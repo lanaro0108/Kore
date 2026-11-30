@@ -34,8 +34,8 @@ export async function buildSite() {
   await mkdir(new URL('../dist/server/', import.meta.url), { recursive: true });
   await build({
     absWorkingDir: root,
-    entryPoints: ['server/worker.mjs'],
-    outfile: 'dist/server/index.js',
+    entryPoints: { index: 'server/worker.mjs', cloudflare: 'server/cloudflare.mjs' },
+    outdir: 'dist/server',
     bundle: true,
     format: 'esm',
     platform: 'neutral',
@@ -54,17 +54,26 @@ export async function buildSite() {
   await copyFile(new URL('../.openai/hosting.json', import.meta.url), new URL('../dist/.openai/hosting.json', import.meta.url));
   await cp(new URL('../drizzle/', import.meta.url), new URL('../dist/drizzle/', import.meta.url), { recursive: true });
   const manifest = JSON.parse(await readFile(new URL('../.openai/hosting.json', import.meta.url), 'utf8'));
+  const databaseId = process.env.KORE_D1_DATABASE_ID?.trim();
+  if (databaseId && !/^[\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12}$/i.test(databaseId)) {
+    throw new Error('KORE_D1_DATABASE_ID deve ser o ID do banco D1 no Cloudflare.');
+  }
   await writeFile(new URL('../dist/server/wrangler.json', import.meta.url), JSON.stringify({
-    name: 'kore-supplyflow',
-    main: 'index.js',
+    name: process.env.KORE_WORKER_NAME?.trim() || 'kore-supplyflow',
+    main: 'cloudflare.js',
     compatibility_date: '2025-10-01',
     d1_databases: [{
       binding: manifest.d1,
-      database_name: 'supplyflow',
-      database_id: '00000000-0000-0000-0000-000000000000',
+      database_name: process.env.KORE_D1_DATABASE_NAME?.trim() || 'supplyflow',
+      database_id: databaseId || '00000000-0000-0000-0000-000000000000',
       migrations_dir: '../drizzle',
     }],
   }, null, 2));
+  const deployDirectory = new URL('../.wrangler/deploy/', import.meta.url);
+  await mkdir(deployDirectory, { recursive: true });
+  await writeFile(new URL('config.json', deployDirectory), JSON.stringify({
+    configPath: '../../dist/server/wrangler.json',
+  }));
   console.log('KORE build concluído em dist/server/index.js');
 }
 
