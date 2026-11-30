@@ -32,7 +32,7 @@ A página inicial abre o boletim diário com comparação por peça e fornecedor
    npx wrangler d1 migrations apply DB --remote --config dist/server/wrangler.json
    ```
 
-4. No Cloudflare Zero Trust, proteja o endereço do Worker com um aplicativo **Access** e uma política para os usuários autorizados. Nas variáveis de execução do Worker, defina `KORE_ACCESS_ISSUER` com o endereço da equipe, por exemplo `https://minha-equipe.cloudflareaccess.com`, e `KORE_ACCESS_AUDIENCE` com a tag AUD do aplicativo. O Worker verifica assinatura, emissor, audiência e prazo de validade do token antes de abrir o painel. Cada conta tem seus próprios registros.
+4. No Cloudflare, abra **Workers & Pages → seu Worker → Access**, proteja **All traffic** e selecione uma política para os usuários autorizados. O Worker recebe do Cloudflare Access a identidade autenticada e usa o ID do usuário para acessar seus registros. Se já usava a validação por JWT com `KORE_ACCESS_ISSUER` e `KORE_ACCESS_AUDIENCE`, mantenha as duas variáveis para continuar nesse modo.
 
 O Cloudflare Workers usa o banco configurado para esse deploy. Ele começa vazio em **Minha operação** e preenche o catálogo fictício ao abrir **Demonstração**.
 
