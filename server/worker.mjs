@@ -15,7 +15,9 @@ function asset(body, type) {
 export default {
   async fetch(request, env) {
     const { pathname } = new URL(request.url);
-    if (['/api/workspace', '/api/history', '/api/invoices', '/api/imports'].includes(pathname)) return handleApi(request, env);
+    if (!__KORE_PUBLIC_DEMO__ && ['/api/workspace', '/api/history', '/api/invoices', '/api/imports'].includes(pathname)) {
+      return handleApi(request, env);
+    }
     if (request.method !== 'GET' && request.method !== 'HEAD') return new Response(null, { status: 405 });
     switch (pathname) {
       case '/assets/app.css': return asset(css, 'text/css; charset=utf-8');

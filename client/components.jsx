@@ -1,3 +1,4 @@
+import { apiFetch } from './api-client.mjs';
 import { useEffect, useRef, useState } from 'react';
 import {
   ArrowDown, ArrowUp, CalendarDays, ChevronDown, Headphones, Keyboard, Lamp, Loader2, Minus,
@@ -159,7 +160,7 @@ export function History({ data, mode, productId, supplierId, onClose }) {
   useEffect(() => {
     const abort = new AbortController();
     const query = new URLSearchParams({ mode, product: productId, supplier: supplierId });
-    fetch('/api/history?' + query, { signal: abort.signal })
+    apiFetch('/api/history?' + query, { signal: abort.signal })
       .then(async response => {
         const payload = await response.json();
         if (!response.ok) throw new Error(payload.error);

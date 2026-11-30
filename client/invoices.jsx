@@ -1,3 +1,4 @@
+import { apiFetch } from './api-client.mjs';
 import { useEffect, useState } from 'react';
 import { Check, Download, FileText, Loader2, RefreshCw } from 'lucide-react';
 import { DataTable, Dialog, Empty, FilterInput, InlineError, Loading, PageHeading, SelectControl, Tag } from './components.jsx';
@@ -101,7 +102,7 @@ export function InvoiceDialog({ sale, environment, data, mode, onClose, onChange
   const endpoint = '/api/invoices?' + new URLSearchParams({ mode, sale: sale.id, env });
   useEffect(() => {
     const abort = new AbortController();
-    fetch(endpoint, { signal: abort.signal }).then(async response => {
+    apiFetch(endpoint, { signal: abort.signal }).then(async response => {
       const value = await response.json();
       if (!response.ok) throw new Error(value.error);
       setPayload(value);
@@ -120,7 +121,7 @@ export function InvoiceDialog({ sale, environment, data, mode, onClose, onChange
     setError('');
     setConfirm(false);
     try {
-      const response = await fetch(endpoint, { method: 'POST', headers: { 'Content-Type': 'application/json' },
+      const response = await apiFetch(endpoint, { method: 'POST', headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ action, draft, revision: invoice?.revision }) });
       const value = await response.json();
       if (!response.ok) throw new Error(value.error);

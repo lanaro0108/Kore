@@ -1,3 +1,4 @@
+import { apiFetch } from './api-client.mjs';
 import { useRef, useState } from 'react';
 import { Check, Loader2, Package, ShoppingBag, Tag as TagIcon } from 'lucide-react';
 import { Dialog, Empty, InlineError, SelectControl, Tag } from './components.jsx';
@@ -242,7 +243,7 @@ export function RecordForm({ kind, record, data, mode, onClose, onSaved, open })
       const key = JSON.stringify([action, values]);
       if (attempted.current?.key !== key) attempted.current = { key, id: crypto.randomUUID() };
       setBusy(true);
-      const response = await fetch('/api/workspace?mode=' + mode, {
+      const response = await apiFetch('/api/workspace?mode=' + mode, {
         method: 'POST', headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ action, data: values, requestId: attempted.current.id }),
       });

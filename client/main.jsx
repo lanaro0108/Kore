@@ -1,3 +1,4 @@
+import { apiFetch, publicDemo } from './api-client.mjs';
 import { useEffect, useMemo, useState } from 'react';
 import { createRoot } from 'react-dom/client';
 import {
@@ -31,6 +32,7 @@ function locationPage() {
 }
 
 function currentMode() {
+  if (publicDemo) return 'demo';
   try {
     const mode = localStorage.getItem('kore-mode');
     return Object.hasOwn(modeLabels, mode) ? mode : 'demo';
@@ -49,10 +51,11 @@ function Masthead({ page, mode, openSearch, openMode, drawer, toggleDrawer, clos
       </nav>
       <div className="masthead-tools">
         <button className="icon-button masthead-search" onClick={openSearch} aria-label="Buscar no painel" title="Buscar (Ctrl K)"><Search size={19}/></button>
-        <button className="mode-pill" onClick={openMode} aria-label="Trocar ambiente">
-          {mode === 'live' ? <Database size={15}/> : <FlaskConical size={15}/>}
-          <span>{modeLabels[mode]}</span>
-        </button>
+        {publicDemo ? <span className="mode-pill"><FlaskConical size={15}/><span>Demonstração pública</span></span> :
+          <button className="mode-pill" onClick={openMode} aria-label="Trocar ambiente">
+            {mode === 'live' ? <Database size={15}/> : <FlaskConical size={15}/>}
+            <span>{modeLabels[mode]}</span>
+          </button>}
         <a className="icon-button settings-link" href="#configuracoes" aria-label="Configurações"
           aria-current={page === 'configuracoes' ? 'page' : undefined}><SettingsIcon size={19}/></a>
         <button className="icon-button masthead-menu" aria-label={drawer ? 'Fechar menu' : 'Abrir menu'}
@@ -126,7 +129,7 @@ function App() {
     const controller = new AbortController();
     const query = new URLSearchParams({ mode, from: span.start, to: span.end });
     setFailure(null);
-    fetch('/api/workspace?' + query, { signal: controller.signal })
+    apiFetch('/api/workspace?' + query, { signal: controller.signal })
       .then(async response => {
         const result = await response.json();
         if (!response.ok) throw new Error(result.error || 'Não foi possível carregar os dados.');

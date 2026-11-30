@@ -1,4 +1,5 @@
 import { useMemo, useState } from 'react';
+import { publicDemo } from './api-client.mjs';
 import { Activity, Building2, Database, Download, FileText, FlaskConical, Package, Pencil, Plus, ShoppingBag, Tag as TagIcon } from 'lucide-react';
 import {
   ChangesTable, DataTable, Empty, FilterInput, PageHeading, PeriodSelect, ProductMark, SelectControl, Tag,
@@ -255,6 +256,14 @@ export function Sales({ data, open }) {
 }
 
 export function Settings({ mode, changeMode, fiscal, legacyDemo }) {
+  if (publicDemo) return <>
+    <PageHeading title="Configurações"/>
+    <section className="panel settings-panel">
+      <div className="panel-header"><div><h2>Demonstração pública</h2>
+        <p>Use dados fictícios. As alterações ficam nesta página e são descartadas quando você recarrega ou fecha a aba.</p>
+      </div></div>
+    </section>
+  </>;
   return <>
     <PageHeading title="Configurações" subtitle="Gerencie o ambiente de trabalho da sua conta"/>
     <section className="panel settings-panel">

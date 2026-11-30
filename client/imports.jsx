@@ -1,3 +1,4 @@
+import { apiFetch } from './api-client.mjs';
 import { useMemo, useRef, useState } from 'react';
 import { CalendarDays, Check, FileSpreadsheet, Upload } from 'lucide-react';
 import { DataTable, Empty, InlineError, Loading, PageHeading, SelectControl, Tag } from './components.jsx';
@@ -107,7 +108,7 @@ export function Imports({ data, mode, onImported, openReport }) {
     setError('');
     setBusy(true);
     try {
-      const response = await fetch('/api/imports?mode=' + encodeURIComponent(mode), {
+      const response = await apiFetch('/api/imports?mode=' + encodeURIComponent(mode), {
         method: 'POST', headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           supplierId: source, day, complete, fileName: sheet.name,
