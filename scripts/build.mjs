@@ -1,6 +1,6 @@
 import { build } from 'esbuild';
 import { createHash } from 'node:crypto';
-import { mkdir, readdir, readFile, writeFile, copyFile, cp } from 'node:fs/promises';
+import { mkdir, readdir, readFile, writeFile, copyFile, unlink } from 'node:fs/promises';
 import { fileURLToPath } from 'node:url';
 
 const root = fileURLToPath(new URL('../', import.meta.url));
@@ -94,7 +94,15 @@ export async function buildSite() {
   await bundleWorkers(true, { 'public-demo': 'server/worker.mjs' });
   await mkdir(new URL('../dist/.openai/', import.meta.url), { recursive: true });
   await copyFile(new URL('../.openai/hosting.json', import.meta.url), new URL('../dist/.openai/hosting.json', import.meta.url));
-  await cp(new URL('../drizzle/', import.meta.url), new URL('../dist/drizzle/', import.meta.url), { recursive: true });
+  const outputMigrations = new URL('../dist/drizzle/', import.meta.url);
+  await mkdir(outputMigrations, { recursive: true });
+  const outputFiles = await readdir(outputMigrations, { withFileTypes: true });
+  for (const entry of outputFiles) {
+    if (entry.isFile() && entry.name.endsWith('.sql') && !filenames.includes(entry.name)) {
+      await unlink(new URL(entry.name, outputMigrations));
+    }
+  }
+  await Promise.all(filenames.map(name => copyFile(new URL(name, migrationDirectory), new URL(name, outputMigrations))));
   const manifest = JSON.parse(await readFile(new URL('../.openai/hosting.json', import.meta.url), 'utf8'));
   const publicDemo = process.env.KORE_PUBLIC_DEMO !== '0';
   const databaseId = process.env.KORE_D1_DATABASE_ID?.trim();
