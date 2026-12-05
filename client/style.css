@@ -567,3 +567,6 @@ tbody tr:hover { background: #fbfbff; }
   .sheet-fieldset { padding-inline: 13px; }
   .sheet-submit { justify-content: flex-start; }
 }
+
+.product-gallery-edit { display: flex; align-items: center; gap: 10px; margin-block: 8px; }
+.product-gallery-edit img { width: 48px; height: 48px; object-fit: contain; border-radius: 5px; background: #f1f2f7; }

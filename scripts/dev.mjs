@@ -11,14 +11,15 @@ const { values } = parseArgs({ options: {
   host: { type: 'string', default: '127.0.0.1' },
   port: { type: 'string', default: '4173' },
   strictPort: { type: 'boolean' },
+  'state-dir': { type: 'string' },
 } });
 
 await buildSite();
 const worker = (await import('../dist/server/index.js')).default;
-const stateDir = new URL('../.local/', import.meta.url);
+const stateDir = values['state-dir'] ? resolve(values['state-dir']) : fileURLToPath(new URL('../.local/', import.meta.url));
 mkdirSync(stateDir, { recursive: true });
-const database = localDatabase(fileURLToPath(new URL('supplyflow.sqlite', stateDir)));
-const imageDirectory = fileURLToPath(new URL('product-images/', stateDir));
+const database = localDatabase(resolve(stateDir, 'supplyflow.sqlite'));
+const imageDirectory = resolve(stateDir, 'product-images');
 const imageRoot = resolve(imageDirectory) + sep;
 mkdirSync(imageDirectory, { recursive: true });
 const imageKeyPattern = /^products\/[a-f0-9]{16}\/[0-9a-f-]{36}\.(?:jpg|png|webp)$/;

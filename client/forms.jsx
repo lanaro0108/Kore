@@ -1,4 +1,4 @@
-import { apiFetch } from './api-client.mjs';
+import { apiFetch, publicDemo } from './api-client.mjs';
 import { useRef, useState } from 'react';
 import { Check, Loader2, Package, ShoppingBag, Tag as TagIcon } from 'lucide-react';
 import { Dialog, Empty, InlineError, SelectControl, Tag } from './components.jsx';
@@ -53,7 +53,7 @@ function PriceNumbers({ latest, initialDay }) {
   </>;
 }
 
-function ProductFields({ record, data }) {
+function ProductFields({ record, data, mode }) {
   const [supplier, setSupplier] = useState('');
   return <>
     <Field label="Nome do produto"><input name="name" autoFocus required maxLength={120} defaultValue={record?.name} placeholder="Ex. Pastilha de freio dianteira"/></Field>
@@ -77,15 +77,30 @@ function ProductFields({ record, data }) {
       <input type="checkbox" name="storeEnabled" defaultChecked={Boolean(record?.storeEnabled)}/>
       <span><strong>Publicar na loja</strong><small>Somente produtos ativos e publicados aparecem no catálogo.</small></span>
     </label>
+    <label className="sheet-complete">
+      <input type="checkbox" name="storeFeatured" defaultChecked={Boolean(record?.storeFeatured)}/>
+      <span>Destacar no catálogo</span>
+    </label>
     <Field label="Aplicações verificadas (uma por linha)"><textarea name="fitments" rows="4" maxLength="12000"
       defaultValue={(record?.fitments || []).map(item => [item.make, item.model, item.version, item.yearFrom, item.yearTo, item.notes].join(' | ')).join('\n')}
       placeholder="Honda | CG 160 | Fan | 2016 | 2020 | Confirmar encaixe"/>
       <small>Formato: marca | modelo | versão | ano inicial | ano final | observação. Cadastre apenas aplicações verificadas.</small>
     </Field>
-    <Field label="Imagem do produto (JPEG, PNG ou WebP, até 3 MB)"><input type="file" name="image" accept="image/jpeg,image/png,image/webp"/>
+    {!publicDemo && <div className="form-section">
+      <h3>Fotos do produto</h3>
+      <Field label="Foto principal" hint="JPEG, PNG ou WebP. Até 3 MB após a otimização.">
+        <input type="file" name="image" accept="image/jpeg,image/png,image/webp"/>
+      </Field>
       {record?.imageKey && <label className="sheet-complete product-image-remove"><input type="checkbox" name="removeImage"/>
-        <span><strong>Remover imagem atual</strong></span></label>}
-    </Field>
+        <span>Remover foto principal</span></label>}
+      {(record?.galleryImages || []).map((key, index) => <label className="product-gallery-edit" key={key}>
+        <img src={productImageEndpoint(mode, record.id) + '&image=' + encodeURIComponent(key)} alt=""/>
+        <input type="checkbox" name="removeGalleryImage" value={key}/> Remover foto adicional {index + 1}
+      </label>)}
+      <Field label="Adicionar foto à galeria" hint="Até cinco fotos adicionais. Você pode enviar uma por vez.">
+        <input type="file" name="galleryImage" accept="image/jpeg,image/png,image/webp"/>
+      </Field>
+    </div>}
     {!record && data.suppliers.length > 0 && <div className="form-section">
       <h3>Preço inicial de fornecedor</h3>
       <Field label="Fornecedor"><SelectControl name="supplierId" value={supplier} onChange={event => setSupplier(event.target.value)}>
@@ -227,6 +242,7 @@ function prepare(kind, form, record, savedId) {
     values.salePrice = centsFromInput(raw.salePrice, 'preço de venda');
     values.ownStock = Number(raw.ownStock);
     values.storeEnabled = form.get('storeEnabled') === 'on';
+    values.storeFeatured = form.get('storeFeatured') === 'on';
     values.oemCodes = String(raw.oemCodes || '').split(/\r?\n/).map(value => value.trim()).filter(Boolean);
     values.fitments = String(raw.fitments || '').split(/\r?\n/).map(line => line.trim()).filter(Boolean).map(line => {
       const [make = '', model = '', version = '', yearFrom = '', yearTo = '', ...notes] = line.split('|').map(value => value.trim());
@@ -275,6 +291,17 @@ async function optimizedImage(file) {
   } finally { bitmap.close(); }
 }
 
+function productImageEndpoint(mode, productId) {
+  return '/api/product-image?mode=' + encodeURIComponent(mode) + '&product=' + encodeURIComponent(productId);
+}
+
+async function changeProductImage(path, image) {
+  const response = await apiFetch(path, image ? { method: 'POST', headers: { 'Content-Type': image.type }, body: image }
+    : { method: 'DELETE' });
+  const result = await response.json();
+  if (!response.ok) throw new Error('Cadastro salvo. ' + (result.error || 'Não foi possível atualizar as fotos.'));
+}
+
 export function RecordForm({ kind, record, data, mode, onClose, onSaved, open }) {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
@@ -296,14 +323,18 @@ export function RecordForm({ kind, record, data, mode, onClose, onSaved, open })
     if (busy) return;
     setError('');
     try {
-      const formData = new FormData(event.currentTarget);
-      const image = kind === 'product' ? formData.get('image') : null;
+      const form = event.currentTarget;
+      const formData = new FormData(form);
+      const image = formData.get('image');
+      const galleryImage = formData.get('galleryImage');
       const values = prepare(kind, formData, record, savedId);
       const isEdit = Boolean(record?.id || savedId);
       const action = kind === 'price' ? 'price.record' : kind === 'saleStatus' ? 'sale.update' : kind + '.' + (isEdit ? 'update' : 'create');
       const key = JSON.stringify([action, values]);
       if (attempted.current?.key !== key) attempted.current = { key, id: crypto.randomUUID() };
       setBusy(true);
+      const cover = image?.size ? await optimizedImage(image) : null;
+      const additional = galleryImage?.size ? await optimizedImage(galleryImage) : null;
       const response = await apiFetch('/api/workspace?mode=' + mode, {
         method: 'POST', headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ action, data: values, requestId: attempted.current.id }),
@@ -313,17 +344,19 @@ export function RecordForm({ kind, record, data, mode, onClose, onSaved, open })
       if (kind === 'product') {
         const productId = record?.id || savedId || attempted.current.id;
         setSavedId(productId);
-        if (image instanceof File && image.size) {
-          const optimized = await optimizedImage(image);
-          const upload = await apiFetch('/api/product-image?mode=' + encodeURIComponent(mode) + '&product=' + encodeURIComponent(productId), {
-            method: 'POST', headers: { 'Content-Type': optimized.type }, body: optimized,
-          });
-          const uploadResult = await upload.json();
-          if (!upload.ok) throw new Error(uploadResult.error || 'Produto salvo. Não foi possível enviar a imagem.');
-        } else if (values.removeImage) {
-          const remove = await apiFetch('/api/product-image?mode=' + encodeURIComponent(mode) + '&product=' + encodeURIComponent(productId), { method: 'DELETE' });
-          const removeResult = await remove.json();
-          if (!remove.ok) throw new Error(removeResult.error || 'Produto salvo. Não foi possível remover a imagem.');
+        const imageEndpoint = productImageEndpoint(mode, productId);
+        if (cover || values.removeImage) {
+          await changeProductImage(imageEndpoint, cover);
+          form.elements.namedItem('image').value = '';
+          const removeCover = form.elements.namedItem('removeImage');
+          if (removeCover) removeCover.checked = false;
+        }
+        for (const imageKey of formData.getAll('removeGalleryImage')) {
+          await changeProductImage(imageEndpoint + '&image=' + encodeURIComponent(imageKey));
+        }
+        if (additional) {
+          await changeProductImage(imageEndpoint + '&slot=gallery', additional);
+          form.elements.namedItem('galleryImage').value = '';
         }
       }
       onSaved(success);
@@ -345,7 +378,7 @@ export function RecordForm({ kind, record, data, mode, onClose, onSaved, open })
           <fieldset disabled={busy}>
             <div className="form-body">
               {kind === 'supplier' && <SupplierFields record={record}/>}
-              {kind === 'product' && <ProductFields record={record} data={data}/>}
+              {kind === 'product' && <ProductFields record={record} data={data} mode={mode}/>}
               {kind === 'price' && <PriceFields record={record} data={data}/>}
               {kind === 'sale' && <SaleFields data={data}/>}
               {kind === 'saleStatus' && <SaleDetails record={record} data={data}/>}

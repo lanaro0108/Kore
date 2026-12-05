@@ -1,5 +1,5 @@
 import { createRemoteJWKSet, jwtVerify } from 'jose';
-import worker from './worker.mjs';
+import worker, { isAdminRoute } from './worker.mjs';
 
 const keysByIssuer = new Map();
 const headers = { 'Cache-Control': 'no-store', 'X-Robots-Tag': 'noindex, nofollow' };
@@ -17,11 +17,12 @@ export default {
     const adminHost = String(env.KORE_ADMIN_HOST || '').trim().toLowerCase();
     if (storeHost || adminHost) {
       if (storeHost && url.hostname.toLowerCase() === storeHost) {
-        if (url.pathname === '/admin' || url.pathname.startsWith('/admin/') ||
-          ['/api/workspace', '/api/history', '/api/invoices', '/api/imports', '/api/product-image'].includes(url.pathname)) {
+        if (isAdminRoute(url.pathname)) {
           return new Response('Não encontrado.', { status: 404, headers });
         }
-        return worker.fetch(request, env);
+        const publicRequest = new Request(request);
+        publicRequest.headers.delete('oai-authenticated-user-id');
+        return worker.fetch(publicRequest, env);
       }
       if (!adminHost || url.hostname.toLowerCase() !== adminHost) {
         return new Response('Não encontrado.', { status: 404, headers });

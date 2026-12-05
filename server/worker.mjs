@@ -5,10 +5,11 @@ import storeHtml from 'virtual:store-html';
 import storeCss from 'virtual:store-css';
 import logo from '../client/kore.svg';
 import partTiles from '../client/part-tiles.webp';
+import storeHero from '../client/store-hero.webp';
 import client from 'virtual:client';
 import storeClient from 'virtual:store-client';
 import { displayFont, font } from 'virtual:font';
-import { handleStoreApi, seoProductResponse, sitemapXml } from './store.mjs';
+import { handleStoreApi, sitemapXml, escapeHtml, storeIndexable, storeOrigin, safePhone } from './store.mjs';
 
 const assetHeaders = { 'Cache-Control': 'public, max-age=300', 'X-Content-Type-Options': 'nosniff' };
 const pageHeaders = {
@@ -23,12 +24,46 @@ function asset(body, type) {
   return new Response(body, { headers: { ...assetHeaders, 'Content-Type': type } });
 }
 
-function storefrontShell(env, url, pathname = url.pathname, productJsonLd = '{}') {
-  const origin = (env.KORE_STORE_ORIGIN || url.origin).replace(/\/$/, '');
-  const title = pathname === '/politica-de-privacidade' ? 'Privacidade | KORE Motopeças' : 'KORE | Peças e acessórios para motocicletas';
-  const description = 'Consulte o catálogo KORE, pesquise por peça e veja as aplicações cadastradas para motocicletas.';
-  return storeHtml.replaceAll('%%TITLE%%', title).replaceAll('%%DESCRIPTION%%', description)
-    .replaceAll('%%CANONICAL%%', origin + pathname).replaceAll('%%OG_IMAGE%%', '').replaceAll('%%PRODUCT_JSONLD%%', productJsonLd);
+const adminApis = new Set(['/api/workspace', '/api/history', '/api/invoices', '/api/imports', '/api/product-image']);
+
+export function isAdminRoute(pathname) {
+  return pathname === '/admin' || pathname.startsWith('/admin/') || adminApis.has(pathname);
+}
+
+function storePage(request, env, product = null, status = 200) {
+  const url = new URL(request.url);
+  const origin = storeOrigin(env, url);
+  const canonical = origin + url.pathname;
+  const image = product?.imageUrl ? origin + product.imageUrl : '';
+  const title = product ? product.name + ' | KORE Motopeças' : url.pathname === '/politica-de-privacidade'
+    ? 'Privacidade | KORE Motopeças' : 'KORE | Peças e acessórios para motocicletas';
+  const description = product
+    ? (product.descriptionShort || product.name + ' · Peça e acessório para motocicleta na KORE.').slice(0, 170)
+    : 'Consulte o catálogo KORE, pesquise por peça e veja as aplicações cadastradas para motocicletas.';
+  const indexable = !__KORE_PUBLIC_DEMO__ && storeIndexable(env) && status === 200;
+  const productData = product && JSON.stringify({
+    '@context': 'https://schema.org', '@type': 'Product', name: product.name, sku: product.sku,
+    description: product.descriptionShort || product.description || product.name,
+    ...(image ? { image } : {}),
+    offers: {
+      '@type': 'Offer', priceCurrency: 'BRL', price: (product.salePrice / 100).toFixed(2), url: canonical,
+      ...(product.availability === 'own' ? { availability: 'https://schema.org/InStock' } : {}),
+    },
+  }).replace(/[<&>]/g, character => '\\u' + character.charCodeAt(0).toString(16).padStart(4, '0'));
+  const fields = {
+    TITLE: escapeHtml(title), DESCRIPTION: escapeHtml(description), CANONICAL: escapeHtml(canonical),
+    CONTACT: __KORE_PUBLIC_DEMO__ ? '' : safePhone(env.KORE_WHATSAPP_PHONE),
+    OG_TYPE: product ? 'product' : 'website', ROBOTS: indexable ? 'index,follow' : 'noindex,nofollow',
+    OG_IMAGE: image ? '<meta property="og:image" content="' + escapeHtml(image) + '">' : '',
+    PRODUCT_CONTENT: product ? '<main><h1>' + escapeHtml(product.name) + '</h1><p>' +
+      escapeHtml(product.description || product.descriptionShort) + '</p></main>' : '',
+    PRODUCT_JSONLD: productData ? '<script type="application/ld+json">' + productData + '</script>' : '',
+  };
+  const body = storeHtml.replace(/%%([A-Z_]+)%%/g, (_, field) => fields[field]);
+  return new Response(request.method === 'HEAD' ? null : body, { status, headers: {
+    ...pageHeaders, 'Cache-Control': 'no-store', 'Referrer-Policy': 'strict-origin-when-cross-origin',
+    ...(indexable ? {} : { 'X-Robots-Tag': 'noindex, nofollow' }),
+  } });
 }
 
 export default {
@@ -36,7 +71,7 @@ export default {
     const url = new URL(request.url);
     const { pathname } = url;
     if (pathname.startsWith('/api/store/')) return handleStoreApi(request, env);
-    if (!__KORE_PUBLIC_DEMO__ && ['/api/workspace', '/api/history', '/api/invoices', '/api/imports', '/api/product-image'].includes(pathname)) {
+    if (!__KORE_PUBLIC_DEMO__ && adminApis.has(pathname)) {
       return handleApi(request, env);
     }
     if (request.method !== 'GET' && request.method !== 'HEAD') return new Response(null, { status: 405, headers: { Allow: 'GET, HEAD' } });
@@ -45,47 +80,43 @@ export default {
       case '/assets/app.js': return asset(client, 'text/javascript; charset=utf-8');
       case '/assets/store.js': return asset(storeClient, 'text/javascript; charset=utf-8');
       case '/assets/store.css': return asset(storeCss, 'text/css; charset=utf-8');
+      case '/assets/store-hero.webp': return asset(storeHero, 'image/webp');
       case '/assets/pecas-moto.webp': return asset(partTiles, 'image/webp');
       case '/assets/inter.woff2': return asset(font, 'font/woff2');
       case '/assets/display.woff2': return asset(displayFont, 'font/woff2');
       case '/favicon.ico':
       case '/assets/kore.svg': return asset(logo, 'image/svg+xml');
-      case '/robots.txt': return new Response(`User-agent: *\nAllow: /\nDisallow: /admin\nDisallow: /api/\nSitemap: ${(env.KORE_STORE_ORIGIN || url.origin).replace(/\/$/, '')}/sitemap.xml\n`, {
-        headers: { 'Content-Type': 'text/plain; charset=utf-8', 'Cache-Control': 'public, max-age=300' },
-      });
-      case '/sitemap.xml': return sitemapXml(env, env.KORE_STORE_ORIGIN || url.origin);
-      case '/admin':
-      case '/admin/':
-        return new Response(request.method === 'HEAD' ? null : html, { headers: {
-          ...pageHeaders, 'Cache-Control': 'private, no-store', 'Referrer-Policy': 'same-origin', 'X-Robots-Tag': 'noindex, nofollow',
-        } });
+      case '/robots.txt': {
+        const rules = !__KORE_PUBLIC_DEMO__ && storeIndexable(env)
+          ? `Allow: /\nDisallow: /admin\nDisallow: /api/\nSitemap: ${storeOrigin(env, url)}/sitemap.xml\n`
+          : 'Disallow: /\nDisallow: /admin\n';
+        return new Response(request.method === 'HEAD' ? null : 'User-agent: *\n' + rules, {
+          headers: { 'Content-Type': 'text/plain; charset=utf-8', 'Cache-Control': 'no-store' },
+        });
+      }
+      case '/sitemap.xml':
+        if (!__KORE_PUBLIC_DEMO__ && storeIndexable(env)) return sitemapXml(env, storeOrigin(env, url), request.method);
+        break;
       case '/':
       case '/politica-de-privacidade':
-        return new Response(request.method === 'HEAD' ? null : storefrontShell(env, url), { headers: {
-          ...pageHeaders, 'Cache-Control': 'public, max-age=60', 'Referrer-Policy': 'strict-origin-when-cross-origin',
-        } });
+        return storePage(request, env);
       default: break;
     }
 
-    if (/^\/admin\/[^/]+$/.test(pathname)) return new Response(request.method === 'HEAD' ? null : html, { headers: {
-      ...pageHeaders, 'Cache-Control': 'private, no-store', 'Referrer-Policy': 'same-origin', 'X-Robots-Tag': 'noindex, nofollow',
-    } });
+    if (pathname === '/admin/' || /^\/admin(?:\/[^/]+)?$/.test(pathname)) {
+      const headers = { ...pageHeaders, 'Cache-Control': 'private, no-store', 'Referrer-Policy': 'same-origin', 'X-Robots-Tag': 'noindex, nofollow' };
+      if (!__KORE_PUBLIC_DEMO__ && !request.headers.get('oai-authenticated-user-id')) {
+        return new Response(request.method === 'HEAD' ? null : 'Entre com sua conta para abrir o painel.', { status: 401, headers });
+      }
+      return new Response(request.method === 'HEAD' ? null : html, { headers });
+    }
 
     if (/^\/produto\/[^/]+$/.test(pathname)) {
-      let slug;
-      try { slug = decodeURIComponent(pathname.slice('/produto/'.length)); }
-      catch { return new Response('Produto não encontrado.', { status: 404, headers: pageHeaders }); }
-      const apiUrl = new URL('/api/store/products/' + encodeURIComponent(slug), url.origin);
+      if (__KORE_PUBLIC_DEMO__) return storePage(request, env);
+      const apiUrl = new URL('/api/store/products/' + pathname.slice('/produto/'.length), url.origin);
       const productResponse = await handleStoreApi(new Request(apiUrl), env);
-      if (!productResponse.ok) return new Response(request.method === 'HEAD' ? null : storefrontShell(env, url), {
-        status: productResponse.status === 503 ? 503 : 404,
-        headers: { ...pageHeaders, 'Cache-Control': 'public, max-age=30', 'Referrer-Policy': 'strict-origin-when-cross-origin' },
-      });
-      const product = await productResponse.json();
-      const shell = seoProductResponse(product, storefrontShell(env, url, pathname, '%%PRODUCT_JSONLD%%'), env.KORE_STORE_ORIGIN || url.origin);
-      return new Response(request.method === 'HEAD' ? null : shell, { headers: {
-        ...pageHeaders, 'Cache-Control': 'public, max-age=60', 'Referrer-Policy': 'strict-origin-when-cross-origin',
-      } });
+      if (!productResponse.ok) return storePage(request, env, null, productResponse.status);
+      return storePage(request, env, await productResponse.json());
     }
     return new Response('Página não encontrada.', { status: 404, headers: { 'X-Content-Type-Options': 'nosniff' } });
   },

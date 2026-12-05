@@ -1,22 +1,25 @@
 import { useEffect, useMemo, useState } from 'react';
 import { createRoot } from 'react-dom/client';
-import { ArrowLeft, ArrowRight, Bike, Check, ChevronDown, CircleAlert, Package, Search } from 'lucide-react';
+import { ArrowLeft, ArrowRight, Bike, Check, ChevronDown, CircleAlert, MessageCircle, Package, Search, SlidersHorizontal } from 'lucide-react';
 import { apiFetch, publicDemo } from './api-client.mjs';
 import { Brand } from './components.jsx';
 import { dayLabel, money } from './model.mjs';
 
 const api = '/api/store';
+const root = document.getElementById('app');
 
 function Catalog() {
   const [query, setQuery] = useState('');
   const [filters, setFilters] = useState({ category: '', brand: '', make: '', model: '', version: '', year: '', availability: '', minPrice: '', maxPrice: '' });
   const [page, setPage] = useState(1);
+  const [selection, setSelection] = useState('all');
+  const [showFilters, setShowFilters] = useState(false);
   const [catalog, setCatalog] = useState(null);
   const [motorcycles, setMotorcycles] = useState([]);
   const [error, setError] = useState('');
   const modelOptions = useMemo(() => [...new Set(motorcycles.filter(item => !filters.make || item.make === filters.make).map(item => item.model))].sort(), [motorcycles, filters.make]);
   const versionOptions = useMemo(() => [...new Set(motorcycles.filter(item => (!filters.make || item.make === filters.make) && (!filters.model || item.model === filters.model)).map(item => item.version))].sort(), [motorcycles, filters.make, filters.model]);
-  const yearOptions = useMemo(() => [...new Set(motorcycles.filter(item => (!filters.make || item.make === filters.make) && (!filters.model || item.model === filters.model) && (!filters.version || item.version === filters.version)).flatMap(item => Array.from({ length: Math.min(item.yearTo - item.yearFrom + 1, 120) }, (_, index) => String(item.yearFrom + index))))].sort(), [motorcycles, filters.make, filters.model, filters.version]);
+  const yearOptions = useMemo(() => [...new Set(motorcycles.filter(item => (!filters.make || item.make === filters.make) && (!filters.model || item.model === filters.model) && (!filters.version || item.version === filters.version)).flatMap(item => Array.from({ length: item.yearTo - item.yearFrom + 1 }, (_, index) => String(item.yearFrom + index))))].sort(), [motorcycles, filters.make, filters.model, filters.version]);
 
   useEffect(() => {
     apiFetch(api + '/motorcycles').then(async response => {
@@ -28,6 +31,8 @@ function Catalog() {
 
   useEffect(() => {
     const params = new URLSearchParams({ page: String(page) });
+    if (selection === 'featured') params.set('featured', '1');
+    if (selection === 'newest') params.set('sort', 'newest');
     if (query.trim()) params.set('q', query.trim());
     for (const [key, value] of Object.entries(filters)) {
       if (!value) continue;
@@ -41,7 +46,7 @@ function Catalog() {
       setError('');
     }).catch(fault => { if (!controller.signal.aborted) setError(fault.message); });
     return () => controller.abort();
-  }, [query, filters, page]);
+  }, [query, filters, page, selection]);
 
   function filter(key, value) {
     setPage(1);
@@ -55,48 +60,81 @@ function Catalog() {
   return <>
     <section className="store-hero">
       <div className="store-hero-copy">
-        <span className="store-eyebrow">KORE · PEÇAS E ACESSÓRIOS</span>
-        <h1>Encontre a peça certa para a sua moto.</h1>
-        <p>Pesquise por nome, SKU ou código OEM. Confira as aplicações cadastradas e fale com a equipe KORE para confirmar disponibilidade.</p>
-        <label className="store-search"><Search size={19}/><input value={query} onChange={event => { setQuery(event.target.value); setPage(1); }} placeholder="Ex.: pastilha de freio, SKU ou código OEM" aria-label="Buscar peças"/></label>
+        <h1>Peças para a sua moto</h1>
+        <p>Busque por nome, SKU ou código OEM e confira as aplicações cadastradas.</p>
+        <label className="store-search"><Search size={20}/><input type="search" value={query}
+          onChange={event => { setQuery(event.target.value); setPage(1); }} placeholder="Ex.: pastilha de freio"
+          aria-label="Buscar peças"/></label>
       </div>
-      <div className="store-hero-mark" aria-hidden="true"><Bike size={74} strokeWidth={1.15}/><span>KORE</span></div>
+      <img className="store-hero-photo" src="/assets/store-hero.webp" alt="" fetchPriority="high" width="1200" height="800"/>
     </section>
 
     {publicDemo && <div className="store-demo-note">Demonstração com dados fictícios. Solicitações não serão enviadas.</div>}
+    <section className="store-fitment-filter panel" id="compatibilidade" aria-labelledby="fitment-title">
+      <div className="store-fitment-heading">
+        <span className="store-fitment-icon"><Bike size={22}/></span>
+        <div><h2 id="fitment-title">Encontre pela sua moto</h2><p>Selecione a aplicação para filtrar o catálogo.</p></div>
+      </div>
+      <div className="store-bike-fields">
+        <Select label="Marca da moto" value={filters.make} onChange={value => filter('make', value)}
+          options={[...new Set(motorcycles.map(item => item.make))].sort()} placeholder="Selecione"/>
+        <Select label="Modelo" value={filters.model} onChange={value => filter('model', value)} options={modelOptions}
+          placeholder="Todos" disabled={!filters.make || !modelOptions.length}/>
+        <Select label="Versão" value={filters.version} onChange={value => filter('version', value)} options={versionOptions}
+          placeholder="Todas" disabled={!filters.model || !versionOptions.length}/>
+        <Select label="Ano" value={filters.year} onChange={value => filter('year', value)} options={yearOptions}
+          placeholder="Todos" disabled={!filters.model || !yearOptions.length}/>
+      </div>
+    </section>
     <section className="store-catalog" aria-labelledby="catalog-title">
-      <div className="store-catalog-heading"><div><span className="store-eyebrow">CATÁLOGO</span><h2 id="catalog-title">Peças para sua motocicleta</h2></div>
-        <span className="store-count">{catalog ? `${catalog.total} produtos` : 'Carregando catálogo'}</span>
+      <div className="store-catalog-heading">
+        <h2 id="catalog-title">Catálogo de peças</h2>
+        <span className="store-count" aria-live="polite">{catalog
+          ? `${catalog.total} ${catalog.total === 1 ? 'produto' : 'produtos'}` : 'Carregando catálogo'}</span>
       </div>
-      <div className="store-filter-row" aria-label="Filtros do catálogo">
-        <Select label="Categoria" value={filters.category} onChange={value => filter('category', value)} options={catalog?.categories || []} placeholder="Todas as categorias"/>
-        <Select label="Marca da peça" value={filters.brand} onChange={value => filter('brand', value)} options={catalog?.brands || []} placeholder="Todas as marcas"/>
-        <Select label="Marca da moto" value={filters.make} onChange={value => filter('make', value)} options={[...new Set(motorcycles.map(item => item.make))].sort()} placeholder="Todas as motos"/>
-        <Select label="Modelo" value={filters.model} onChange={value => filter('model', value)} options={modelOptions} placeholder="Todos os modelos" disabled={!modelOptions.length}/>
-        <Select label="Versão" value={filters.version} onChange={value => filter('version', value)} options={versionOptions} placeholder="Todas as versões" disabled={!versionOptions.length}/>
-        <Select label="Ano" value={filters.year} onChange={value => filter('year', value)} options={yearOptions} placeholder="Todos os anos" disabled={!yearOptions.length}/>
-        <Select label="Disponibilidade" value={filters.availability} onChange={value => filter('availability', value)} options={[
-          { value: 'own', label: 'Estoque próprio' }, { value: 'supplier', label: 'Informada por fornecedor' },
-          { value: 'confirm', label: 'Consultar disponibilidade' },
-        ]} placeholder="Qualquer disponibilidade"/>
-        <PriceInput label="Preço mínimo (R$)" value={filters.minPrice} onChange={value => { setPage(1); setFilters(current => ({ ...current, minPrice: value })); }}/>
-        <PriceInput label="Preço máximo (R$)" value={filters.maxPrice} onChange={value => { setPage(1); setFilters(current => ({ ...current, maxPrice: value })); }}/>
+      <div className="store-catalog-layout">
+        <aside className="store-filters panel" aria-label="Filtros do catálogo">
+          <h3><SlidersHorizontal size={17}/>Filtros</h3>
+          <button className="button button-secondary store-toggle" type="button" aria-expanded={showFilters}
+            aria-controls="part-filters" onClick={() => setShowFilters(value => !value)}>
+            <SlidersHorizontal size={17}/>Filtros de peças<ChevronDown size={16}/>
+          </button>
+          <div id="part-filters" className={'store-filter-row' + (showFilters ? ' expanded' : '')}>
+            <Select label="Categoria" value={filters.category} onChange={value => filter('category', value)}
+              options={catalog?.categories || []} placeholder="Todas"/>
+            <Select label="Marca da peça" value={filters.brand} onChange={value => filter('brand', value)}
+              options={catalog?.brands || []} placeholder="Todas"/>
+            <Select label="Disponibilidade" value={filters.availability} onChange={value => filter('availability', value)} options={[
+              { value: 'own', label: 'Estoque próprio' }, { value: 'supplier', label: 'Informada por fornecedor' },
+              { value: 'confirm', label: 'Consultar disponibilidade' },
+            ]} placeholder="Todas"/>
+            <PriceInput label="Preço mínimo (R$)" value={filters.minPrice} onChange={value => filter('minPrice', value)}/>
+            <PriceInput label="Preço máximo (R$)" value={filters.maxPrice} onChange={value => filter('maxPrice', value)}/>
+          </div>
+        </aside>
+        <div className="store-results">
+          <div className="store-selection" role="group" aria-label="Seleção do catálogo">
+            {[['all', 'Todos'], ['featured', 'Destaques'], ['newest', 'Mais recentes']].map(([value, label]) =>
+              <button key={value} type="button" aria-pressed={selection === value}
+                onClick={() => { setSelection(value); setPage(1); }}>{label}</button>)}
+          </div>
+          {error ? <div className="store-message" role="alert"><CircleAlert size={19}/><span>{error}</span></div> : !catalog ?
+            <div className="store-message" role="status">Carregando peças…</div> : catalog.items.length ? <>
+              <div className="store-product-grid">{catalog.items.map(product => <ProductCard key={product.slug} product={product}/>)}</div>
+              {catalog.totalPages > 1 && <nav className="store-pagination" aria-label="Páginas do catálogo">
+                <button className="store-page-button" disabled={page <= 1} onClick={() => setPage(value => value - 1)}><ArrowLeft size={17}/>Anterior</button>
+                <span>Página {page} de {catalog.totalPages}</span>
+                <button className="store-page-button" disabled={page >= catalog.totalPages} onClick={() => setPage(value => value + 1)}>Próxima<ArrowRight size={17}/></button>
+              </nav>}
+            </> : <div className="store-empty"><Package size={28}/><strong>Nenhuma peça encontrada</strong><span>Ajuste a busca ou os filtros e tente novamente.</span></div>}
+        </div>
       </div>
-      {error ? <div className="store-message" role="alert"><CircleAlert size={19}/><span>{error}</span></div> : !catalog ?
-        <div className="store-message" role="status">Carregando peças…</div> : catalog.items.length ? <>
-          <div className="store-product-grid">{catalog.items.map(product => <ProductCard key={product.slug} product={product}/>)}</div>
-          {catalog.totalPages > 1 && <nav className="store-pagination" aria-label="Páginas do catálogo">
-            <button className="store-page-button" disabled={page <= 1} onClick={() => setPage(value => value - 1)}><ArrowLeft size={17}/>Anterior</button>
-            <span>Página {page} de {catalog.totalPages}</span>
-            <button className="store-page-button" disabled={page >= catalog.totalPages} onClick={() => setPage(value => value + 1)}>Próxima<ArrowRight size={17}/></button>
-          </nav>}
-        </> : <div className="store-empty"><Package size={28}/><strong>Nenhuma peça encontrada</strong><span>Ajuste a busca ou os filtros e tente novamente.</span></div>}
     </section>
   </>;
 }
 
 function Select({ label, value, onChange, options, placeholder, disabled = false }) {
-  return <label className="store-select"><span>{label}</span><span className="store-select-control"><select value={value} disabled={disabled} onChange={event => onChange(event.target.value)}>
+  return <label className="store-select"><span>{label}</span><span className="store-select-control"><select aria-label={label} value={value} disabled={disabled} onChange={event => onChange(event.target.value)}>
     <option value="">{placeholder}</option>{options.map(option => typeof option === 'string' ?
       <option key={option} value={option}>{option}</option> : <option key={option.value} value={option.value}>{option.label}</option>)}
   </select><ChevronDown size={15}/></span></label>;
@@ -134,6 +172,7 @@ function ProductPage() {
   const [product, setProduct] = useState(null);
   const [error, setError] = useState('');
   const [quantity, setQuantity] = useState(1);
+  const [photo, setPhoto] = useState(0);
   useEffect(() => {
     const controller = new AbortController();
     apiFetch(api + '/products/' + encodeURIComponent(slug), { signal: controller.signal }).then(async response => {
@@ -153,7 +192,14 @@ function ProductPage() {
   return <>
     <a className="store-back" href="/"><ArrowLeft size={17}/>Voltar ao catálogo</a>
     <article className="store-product-detail">
-      <div className="store-detail-image">{product.imageUrl ? <img src={product.imageUrl} alt={product.name}/> : <span className="store-image-placeholder"><Package size={58}/></span>}</div>
+      <div>
+        <div className="store-detail-image">{product.imageUrls[photo] ? <img src={product.imageUrls[photo]} alt={product.name}/> :
+          <span className="store-image-placeholder"><Package size={58}/></span>}</div>
+        {product.imageUrls.length > 1 && <div className="store-photo-options" role="group" aria-label="Fotos do produto">
+          {product.imageUrls.map((url, index) => <button key={url} type="button" onClick={() => setPhoto(index)}
+            aria-label={`Ver foto ${index + 1}`} aria-pressed={index === photo}><img src={url} alt=""/></button>)}
+        </div>}
+      </div>
       <div className="store-detail-copy">
         <span className="store-eyebrow">{product.category || 'PEÇAS E ACESSÓRIOS'}{product.manufacturer ? ' · ' + product.manufacturer : ''}</span>
         <h1>{product.name}</h1>
@@ -165,7 +211,7 @@ function ProductPage() {
           {product.manufacturerCode && <div><dt>Código do fabricante</dt><dd>{product.manufacturerCode}</dd></div>}
           {product.oemCodes.length > 0 && <div><dt>Códigos OEM</dt><dd>{product.oemCodes.join(', ')}</dd></div>}
         </dl>
-        <label className="store-quantity">Quantidade<input type="number" min="1" max="100" value={quantity} onChange={event => setQuantity(Math.max(1, Math.min(100, Number(event.target.value) || 1)))}/></label>
+        <label className="store-quantity">Quantidade<input type="number" min="1" max="100" value={quantity} onChange={event => setQuantity(Math.max(1, Math.min(100, Math.trunc(Number(event.target.value)) || 1)))}/></label>
         {whatsapp ? <a className="store-button" href={whatsapp} target="_blank" rel="noopener noreferrer">Solicitar orçamento pelo WhatsApp <ArrowRight size={17}/></a> :
           <p className="store-no-contact">{publicDemo ? 'A demonstração não envia solicitações.' : 'O contato comercial ainda não está configurado.'}</p>}
         <small className="store-quote-note">Esta solicitação não gera pedido nem confirma pagamento.</small>
@@ -196,13 +242,24 @@ function PrivacyPage() {
 
 function Storefront() {
   const detail = window.location.pathname.startsWith('/produto/');
+  const phone = root.dataset.whatsappPhone;
   const privacy = window.location.pathname === '/politica-de-privacidade';
   return <div className="storefront">
     <a className="store-skip" href="#store-main">Pular para o conteúdo</a>
-    <header className="store-header"><div className="store-header-inner"><a href="/" aria-label="KORE, início"><Brand/></a><nav aria-label="Navegação principal"><a href="/#catalog-title">Catálogo</a><a href="/#store-footer">Contato</a></nav></div></header>
+    <header className="store-header masthead">
+      <div className="store-header-inner masthead-inner">
+        <a className="store-brand brand-link" href="/" aria-label="KORE Motopeças, início"><Brand/><span>Motopeças</span></a>
+        <nav className="masthead-nav" aria-label="Navegação principal">
+          <a className={privacy ? undefined : 'active'} href="/#catalog-title">Catálogo</a>
+          <a href="/#compatibilidade">Compatibilidade</a>
+        </nav>
+        {phone && <a className="store-contact mode-pill" href={'https://wa.me/' + phone} target="_blank"
+          rel="noopener noreferrer" aria-label="Atendimento pelo WhatsApp"><MessageCircle size={16}/><span>Atendimento</span></a>}
+      </div>
+    </header>
     <main className="store-main" id="store-main">{privacy ? <PrivacyPage/> : detail ? <ProductPage/> : <Catalog/>}</main>
-    <footer className="store-footer" id="store-footer"><div><Brand/><p>Peças e acessórios para motocicletas.</p></div><div><strong>Atendimento</strong><p>Fale com a equipe KORE para solicitar orçamento e confirmar disponibilidade.</p></div><a href="/politica-de-privacidade">Privacidade</a><span>© KORE</span></footer>
+    <footer className="store-footer" id="store-footer"><div><Brand/><p>Peças e acessórios para motocicletas.</p></div><div><strong>Atendimento</strong>{phone ? <p><a href={'https://wa.me/' + phone} target="_blank" rel="noopener noreferrer">Fale com a equipe pelo WhatsApp</a></p> : <p>Contato comercial ainda indisponível.</p>}</div><a href="/politica-de-privacidade">Privacidade</a><span>© KORE</span></footer>
   </div>;
 }
 
-createRoot(document.getElementById('app')).render(<Storefront/>);
+createRoot(root).render(<Storefront/>);

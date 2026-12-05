@@ -36,3 +36,5 @@ APIs de catálogo usam cache público de 30 segundos; imagens usam chave imutáv
 Não há CORS aberto. A CSP permite scripts, fontes, estilos e imagens do próprio Worker. Host administrativo recebe `noindex`; `robots.txt` não substitui Access. O backend atual ainda não tem RBAC, rate limit de domínio, trilha geral de auditoria ou autenticação de consumidor.
 
 Workers têm limite de memória de 128 MB; D1 tem limite de 10 GB no plano pago e consultas devem usar índices e resultados limitados. O catálogo usa páginas pequenas. O painel legado ainda carrega algumas coleções completas. Consulte [limites de Workers](https://developers.cloudflare.com/workers/platform/limits/) e [limites de D1](https://developers.cloudflare.com/d1/platform/limits/) antes de aumentar importações ou relatórios.
+
+A galeria preserva a capa no cadastro de produto e relaciona fotos adicionais ao mesmo owner. A loja usa o mesmo conjunto de estilos do painel para tipografia, cabeçalho, controles e cores. O banner é ilustrativo. As imagens dos produtos exibidos vêm do catálogo cadastrado.

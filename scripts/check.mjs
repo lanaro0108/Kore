@@ -9,6 +9,7 @@ import { guessColumns, previewQuotes, readQuotesFile } from '../client/spreadshe
 
 const worker = (await import('../dist/server/index.js')).default;
 const cloudflare = (await import('../dist/server/cloudflare.js')).default;
+const publicDemo = (await import('../dist/server/public-demo.js')).default;
 const scratch = mkdtempSync(join(tmpdir(), 'kore-check-'));
 const filename = join(scratch, 'check.sqlite');
 let db = localDatabase(filename);
@@ -74,9 +75,12 @@ try {
   await write('product.update', {
     id: 'product-test', name: 'Produto de teste', sku: 'TEST-001', category: 'Freios', salePrice: 17500,
     status: 'active', descriptionShort: 'Peça de demonstração para validar o catálogo.', description: 'Descrição de teste.',
-    manufacturer: 'Marca de teste', manufacturerCode: 'FAB-01', ownStock: 0, storeEnabled: true,
+    manufacturer: 'Marca de teste', manufacturerCode: 'FAB-01', ownStock: 0, storeEnabled: true, storeFeatured: true,
     oemCodes: ['OEM-ABC', 'OEM-XYZ'],
-    fitments: [{ make: 'Honda', model: 'CG 160', version: 'Fan', yearFrom: 2016, yearTo: 2020, notes: 'Confirmar encaixe.' }],
+    fitments: [
+      { make: 'Honda', model: 'CG 160', version: 'Fan', yearFrom: 2016, yearTo: 2020, notes: 'Confirmar encaixe.' },
+      { make: 'Yamaha', model: 'Fazer 250', version: 'ABS', yearFrom: 2019, yearTo: 2022, notes: '' },
+    ],
   }, 'product-update-test');
   const foundByOem = (await publicRequest('/api/store/catalog?q=OEM-ABC')).payload;
   assert.equal(foundByOem.total, 1);
@@ -105,6 +109,16 @@ try {
   assert.equal((await publicRequest('/api/store/catalog?make=Honda&model=CG+160&version=Fan&year=2021')).payload.total, 0);
   await publicRequest('/api/store/catalog?year=1884', { status: 400 });
   await publicRequest('/api/store/catalog?q=' + encodeURIComponent('Ã¡'.repeat(30)), { status: 400 });
+  assert.equal((await publicRequest('/api/store/catalog?make=Yamaha&model=Fazer+250&version=ABS&year=2022')).payload.total, 1);
+  assert.equal((await publicRequest('/api/store/catalog?featured=1')).payload.total, 1);
+  assert.equal((await publicRequest('/api/store/catalog?sort=newest')).payload.items[0].sku, 'OWN-001');
+  await publicRequest('/api/store/catalog', { env: { ...publicEnv(), KORE_STORE_OWNER: JSON.stringify(['tester', 'demo-motos']) }, status: 503 });
+  const replayProduct = { name: 'Peça de teste para repetição', sku: 'REPLAY-001', salePrice: 2000, status: 'active',
+    oemCodes: ['OEM-REPLAY'], fitments: [{ make: 'Honda', model: 'CG 160', version: 'Fan', yearFrom: 2020, yearTo: 2021 }] };
+  await Promise.all([write('product.create', replayProduct, 'product-replay'), write('product.create', replayProduct, 'product-replay')]);
+  const replayRecord = (await request('/api/workspace')).products.find(item => item.id === 'product-replay');
+  assert.equal(replayRecord.fitments.length, 1);
+  assert.deepEqual(replayRecord.oemCodes, ['OEM-REPLAY']);
   const productSlug = foundByOem.items[0].slug;
   const productDetails = (await publicRequest('/api/store/products/' + productSlug)).payload;
   assert.deepEqual(productDetails.oemCodes, ['OEM-ABC', 'OEM-XYZ']);
@@ -128,6 +142,46 @@ try {
   const imageResponse = await worker.fetch(new Request('https://loja.kore.test' + '/api/store/images/' + savedImage.imageKey), publicEnv());
   assert.equal(imageResponse.status, 200);
   assert.equal(imageResponse.headers.get('content-type'), 'image/png');
+  assert.equal(imageResponse.headers.get('cache-control'), 'no-store');
+
+  const imageEndpoint = 'https://check.sites.test/api/product-image?mode=live&product=product-test';
+  const imageHeaders = { 'oai-authenticated-user-id': 'tester', 'content-type': 'image/png', 'content-length': String(png.byteLength) };
+  const uploadGallery = extraHeaders => worker.fetch(new Request(imageEndpoint + '&slot=gallery', {
+    method: 'POST', headers: { ...imageHeaders, ...extraHeaders }, body: png,
+  }), publicEnv());
+  assert.equal((await uploadGallery({ origin: 'https://loja.kore.test' })).status, 415);
+  const galleryKeys = [];
+  for (let index = 0; index < 5; index++) {
+    const response = await uploadGallery();
+    assert.equal(response.status, 200);
+    galleryKeys.push((await response.json()).imageKey);
+  }
+  assert.equal((await uploadGallery()).status, 409);
+  assert.equal(objects.size, 6);
+  assert.equal((await publicRequest('/api/store/products/' + productSlug)).payload.imageUrls.length, 6);
+  const previewUrl = imageEndpoint + '&image=' + encodeURIComponent(galleryKeys[0]);
+  for (const [identity, status] of [['tester', 200], ['other', 404]]) {
+    const response = await worker.fetch(new Request(previewUrl, { headers: { 'oai-authenticated-user-id': identity } }), publicEnv());
+    assert.equal(response.status, status);
+  }
+  const deleteImage = await worker.fetch(new Request(previewUrl, {
+    method: 'DELETE', headers: { 'oai-authenticated-user-id': 'tester' },
+  }), publicEnv());
+  assert.equal(deleteImage.status, 200);
+  assert.equal(objects.has(galleryKeys[0]), false);
+  await publicRequest('/api/store/images/' + galleryKeys[0], { status: 404 });
+
+  const origin = 'https://loja.kore.test';
+  const indexableEnv = { ...publicEnv(), KORE_STORE_ORIGIN: origin, KORE_STORE_INDEX: '1' };
+  const { payload: productPage } = await publicRequest('/produto/' + productSlug, { env: { ...indexableEnv, DB: db } });
+  assert.match(productPage, /<title>Produto de teste \| KORE Motopeças<\/title>/);
+  assert.ok(productPage.includes('href="' + origin + '/produto/' + productSlug + '"'));
+  assert.ok(productPage.includes('content="' + origin + '/api/store/images/' + savedImage.imageKey + '"'));
+  const jsonLd = productPage.match(/<script type="application\/ld\+json">(.+)<\/script>/)[1];
+  assert.equal(JSON.parse(jsonLd).sku, 'TEST-001');
+  assert.equal(JSON.parse(jsonLd).offers.price, '175.00');
+  assert.match(productPage, /<h1>Produto de teste<\/h1>/);
+  assert.equal((await publicRequest('/produto/' + productSlug)).response.headers.get('x-robots-tag'), 'noindex, nofollow');
   const badImageResponse = await worker.fetch(new Request('https://check.sites.test/api/product-image?mode=live&product=product-test', {
     method: 'POST', headers: { 'oai-authenticated-user-id': 'tester', 'content-type': 'image/png', 'content-length': '4' }, body: new Uint8Array([0, 1, 2, 3]),
   }), publicEnv());
@@ -146,6 +200,10 @@ try {
   await publicRequest('/api/store/products/' + productSlug, { status: 404 });
   const privateImageResponse = await worker.fetch(new Request('https://loja.kore.test/api/store/images/' + savedImage.imageKey), publicEnv());
   assert.equal(privateImageResponse.status, 404);
+  await publicRequest('/api/store/images/' + galleryKeys[1], { status: 404 });
+  const hiddenPage = await publicRequest('/produto/' + productSlug, { status: 404, env: indexableEnv });
+  assert.equal(hiddenPage.response.headers.get('cache-control'), 'no-store');
+  assert.doesNotMatch(hiddenPage.payload, /<h1>Produto de teste<\/h1>/);
   await write('product.update', {
     id: 'product-test', name: 'Produto de teste', sku: 'TEST-001', category: 'Freios', salePrice: 17500,
     status: 'active', descriptionShort: 'Peça de demonstração para validar o catálogo.', description: 'Descrição de teste.',
@@ -293,10 +351,17 @@ try {
   assert.equal(spoofedProtectedApi.status, 401);
   const robots = await worker.fetch(new Request('https://loja.kore.test/robots.txt'), publicEnv());
   assert.match(await robots.text(), /Disallow: \/admin/);
-  const sitemap = await worker.fetch(new Request('https://loja.kore.test/sitemap.xml'), publicEnv());
-  assert.equal(sitemap.status, 200);
-  assert.match(await sitemap.text(), /produto-de-teste-test-001/);
-  console.log('Validados: catálogo de moto, leitura de CSV, importação idempotente, cotações ausentes, isolamento e NF-e simulada.');
+  await publicRequest('/sitemap.xml', { status: 404 });
+  const sitemap = await publicRequest('/sitemap.xml', { env: { ...indexableEnv, DB: db } });
+  assert.ok(sitemap.payload.includes(origin + '/produto/' + productSlug));
+  const demoProduct = await publicDemo.fetch(new Request(origin + '/produto/' + productSlug), {});
+  assert.equal(demoProduct.status, 200);
+  assert.equal(demoProduct.headers.get('x-robots-tag'), 'noindex, nofollow');
+  const demoRobots = await publicDemo.fetch(new Request(origin + '/robots.txt'), {});
+  assert.match(await demoRobots.text(), /^Disallow: \/$/m);
+  const rawAdmin = await worker.fetch(new Request(origin + '/admin'), publicEnv());
+  assert.equal(rawAdmin.status, 401);
+  console.log('Validados: painel, CSV, importação idempotente, vendas, NF-e simulada, catálogo, publicação, compatibilidade, galeria, autorização e SEO.');
 } finally {
   db.close();
   rmSync(scratch, { force: true, recursive: true });
