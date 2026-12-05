@@ -4,7 +4,7 @@ Painel administrativo para fornecedores, catálogo, preços de compra e pedidos,
 
 ## Loja pública — Fase 1
 
-No ambiente local, a loja abre em `/` e o painel em `/admin`. Cadastre produtos no painel, preencha descrição, marca, OEM e aplicações, informe estoque próprio e marque **Publicar na loja**. A demonstração mostra somente itens fictícios selecionados. Em produção, a loja lê produtos publicados no workspace live configurado; veja [implantação](docs/DEPLOYMENT.md) antes de publicar.
+No ambiente local, a loja abre em `/` e o painel em `/admin`. Cadastre produtos no painel, preencha descrição, marca, OEM e aplicações, informe estoque próprio adicione a foto principal e as fotos da galeria, e marque **Publicar na loja**. Marque **Destacar no catálogo** para incluir o item na seleção de destaques. A demonstração mostra somente itens fictícios selecionados. Em produção, a loja lê produtos publicados no workspace live configurado; veja [implantação](docs/DEPLOYMENT.md) antes de publicar.
 
 A loja permite busca e filtros, páginas de produto, contato por WhatsApp e catálogo amigável a mecanismos de busca. Nesta fase o WhatsApp é um pedido de orçamento iniciado pelo visitante; não há carrinho, pagamento, checkout ou pedido confirmado. Cotações de fornecedor não são estoque próprio e aparecem como disponibilidade recente sujeita a confirmação.
 
@@ -26,7 +26,7 @@ npm run check
 
 O build gera o Worker e a migração em `dist/`. Os registros são armazenados em centavos. O relatório usa o último preço de cada dia e compara com a observação mais recente de um dia anterior. Quando só há registros do mesmo dia, usa o primeiro deles como referência. A venda guarda preço, custo, frete e taxas na data do lançamento.
 
-A página inicial abre o boletim diário com comparação por peça e fornecedor. O histórico permite outro intervalo e ambos os relatórios exportam a seleção em CSV. A leitura agendada depende de uma fonte autorizada pelo fornecedor.
+A página inicial do painel administrativo abre o boletim diário com comparação por peça e fornecedor. O histórico permite outro intervalo e ambos os relatórios exportam a seleção em CSV. A leitura agendada depende de uma fonte autorizada pelo fornecedor.
 
 ## Publicar no Cloudflare Workers
 

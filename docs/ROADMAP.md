@@ -15,7 +15,7 @@ Escopo desta entrega: Fase 0 e Fase 1 do MVP. As fases abaixo são planejamento,
 3. Configurar o número comercial E.164 em `KORE_WHATSAPP_PHONE`; validar o texto final de contato e a política de privacidade com a empresa.
 4. Cadastrar produtos reais, preços, estoque próprio, imagens e compatibilidades verificadas; confirmar o catálogo com a equipe.
 5. Para mais de um administrador, decidir e executar a migração do owner individual para identidade comercial compartilhada.
-6. Validar visualmente em desktop/celular e fazer homologação no Cloudflare antes de publicar.
+6. Fazer homologação nos domínios e recursos remotos, validar os dados reais em desktop e celular e aprovar o texto de privacidade e as condições comerciais antes de publicar.
 
 ## Automação de estoque de fornecedor
 

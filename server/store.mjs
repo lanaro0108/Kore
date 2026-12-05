@@ -1,9 +1,12 @@
 import { today } from './dates.mjs';
 import { id, InputError } from './input.mjs';
 
-const publicHeaders = { 'Cache-Control': 'public, max-age=30, stale-while-revalidate=60', 'X-Content-Type-Options': 'nosniff' };
+const publicHeaders = { 'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff' };
 const privateHeaders = { 'Cache-Control': 'private, no-store', 'X-Content-Type-Options': 'nosniff' };
 const maxPageSize = 24;
+const maxGalleryImages = 5;
+const imageKeyPattern = /^products\/[a-f0-9]{16}\/[0-9a-f-]{36}\.(?:jpg|png|webp)$/;
+const imagePath = key => '/api/store/images/' + key;
 
 function completeSheetMissing(offer = 'o', price = 'pr') {
   return `NOT EXISTS (SELECT 1 FROM sheet_imports si WHERE si.owner = ${offer}.owner
@@ -18,12 +21,18 @@ function statement(db, sql, ...values) {
   return db.prepare(sql).bind(...values);
 }
 
-function storeOwner(env) {
-  return typeof env.KORE_STORE_OWNER === 'string' && env.KORE_STORE_OWNER.length > 0 && env.KORE_STORE_OWNER.length <= 500
-    ? env.KORE_STORE_OWNER : null;
+function storeOwner(env, demo = false) {
+  const value = env.KORE_STORE_OWNER;
+  if (typeof value !== 'string' || value.length > 500) return null;
+  try {
+    const owner = JSON.parse(value);
+    if (Array.isArray(owner) && owner.length === 2 && typeof owner[0] === 'string' && owner[0].trim() &&
+      owner[1] === (demo ? 'demo-motos' : 'live')) return value;
+  } catch { /* Invalid configuration must fail closed. */ }
+  return null;
 }
 
-function safePhone(value) {
+export function safePhone(value) {
   const phone = String(value || '').replace(/\D/g, '');
   return phone.length >= 10 && phone.length <= 15 ? phone : '';
 }
@@ -43,7 +52,7 @@ function publicProduct(row) {
     descriptionShort: row.descriptionShort,
     description: row.description,
     salePrice: row.salePrice,
-    imageUrl: row.imageKey ? '/api/store/images/' + row.imageKey : '',
+    imageUrl: row.imageKey ? imagePath(row.imageKey) : '',
     availability: row.ownStock > 0 ? 'own' : row.supplierAvailable ? 'supplier' : 'confirm',
     availabilityDay: row.ownStock > 0 ? '' : row.availabilityDay || '',
   };
@@ -51,7 +60,8 @@ function publicProduct(row) {
 
 function productSelect() {
   return `SELECT p.id, p.name, p.sku, p.category, p.sale_price AS salePrice, p.description_short AS descriptionShort,
-    p.description, p.manufacturer, p.manufacturer_code AS manufacturerCode, p.slug, p.image_key AS imageKey,
+    p.description, p.manufacturer, p.manufacturer_code AS manufacturerCode, p.slug, COALESCE(p.image_key, (SELECT gallery.image_key FROM product_gallery_images gallery
+      WHERE gallery.owner = p.owner AND gallery.product_id = p.id ORDER BY gallery.created_at, gallery.image_key LIMIT 1)) AS imageKey,
     p.own_stock AS ownStock,
     COALESCE((SELECT MAX(pr.observed_day) FROM offers o JOIN prices pr ON pr.entry = (
       SELECT latest.entry FROM prices latest WHERE latest.owner = o.owner AND latest.product_id = o.product_id
@@ -97,6 +107,7 @@ function filters(url, owner) {
       OR EXISTS (SELECT 1 FROM product_oems oem WHERE oem.owner = p.owner AND oem.product_id = p.id AND oem.code LIKE ? ESCAPE '\\' COLLATE NOCASE))`);
     values.push(pattern, pattern, pattern, pattern);
   }
+  if (url.searchParams.get('featured') === '1') clauses.push('p.store_featured = 1');
   if (category) { clauses.push('p.category = ?'); values.push(category); }
   if (brand) { clauses.push('p.manufacturer = ?'); values.push(brand); }
   if (minPrice != null) { clauses.push('p.sale_price >= ?'); values.push(minPrice); }
@@ -155,9 +166,10 @@ async function catalog(db, owner, url, env) {
   const page = safePage(url);
   const fresh = today();
   const start = (page - 1) * maxPageSize;
+  const order = url.searchParams.get('sort') === 'newest' ? 'p.created_at DESC, p.id DESC' : 'p.name COLLATE NOCASE, p.id';
   const [count, rows, cats, brands] = await db.batch([
     statement(db, `SELECT COUNT(*) AS total FROM products p WHERE ${where}`, ...values),
-    statement(db, `${productSelect()} WHERE ${where} ORDER BY p.name COLLATE NOCASE LIMIT ? OFFSET ?`,
+    statement(db, `${productSelect()} WHERE ${where} ORDER BY ${order} LIMIT ? OFFSET ?`,
       ...productParameters(fresh), ...values, maxPageSize, start),
     statement(db, `SELECT DISTINCT category FROM products WHERE owner = ? AND status = 'active'
       AND store_enabled = 1 AND category <> '' ORDER BY category COLLATE NOCASE LIMIT 100`, owner),
@@ -188,16 +200,19 @@ async function productDetails(db, owner, slug, env) {
   const row = await statement(db, `${productSelect()} WHERE p.owner = ? AND p.status = 'active'
     AND p.store_enabled = 1 AND p.slug = ? LIMIT 1`, fresh, fresh, owner, slug).first();
   if (!row) return null;
-  const [oems, fitments, related] = await db.batch([
+  const [oems, fitments, related, gallery] = await db.batch([
     statement(db, 'SELECT code FROM product_oems WHERE owner = ? AND product_id = ? ORDER BY code COLLATE NOCASE', owner, row.id),
     statement(db, `SELECT m.make, m.model, m.version, f.year_from AS yearFrom, f.year_to AS yearTo, f.notes
       FROM product_fitments f JOIN motorcycles m ON m.owner = f.owner AND m.id = f.motorcycle_id
       WHERE f.owner = ? AND f.product_id = ? ORDER BY m.make COLLATE NOCASE, m.model COLLATE NOCASE, f.year_from`, owner, row.id),
     statement(db, `${productSelect()} WHERE p.owner = ? AND p.status = 'active' AND p.store_enabled = 1
       AND p.category = ? AND p.id <> ? ORDER BY p.name COLLATE NOCASE LIMIT 4`, fresh, fresh, owner, row.category, row.id),
+    statement(db, `SELECT image_key AS imageKey FROM product_gallery_images
+      WHERE owner = ? AND product_id = ? ORDER BY created_at, image_key`, owner, row.id),
   ]);
   return {
     ...publicProduct(row),
+    imageUrls: [...new Set([row.imageKey, ...gallery.results.map(image => image.imageKey)].filter(Boolean))].map(imagePath),
     oemCodes: oems.results.map(item => item.code),
     fitments: fitments.results,
     categories: await categories(db, owner),
@@ -206,9 +221,9 @@ async function productDetails(db, owner, slug, env) {
   };
 }
 
-export async function handleStoreApi(request, env) {
+export async function handleStoreApi(request, env, { demo = false } = {}) {
   const db = env.DB;
-  const owner = storeOwner(env);
+  const owner = storeOwner(env, demo);
   if (!db || !owner) return Response.json({ error: 'A loja ainda não está configurada.' }, { status: 503, headers: privateHeaders });
   if (request.method !== 'GET') return Response.json({ error: 'Método indisponível.' }, { status: 405, headers: publicHeaders });
   const url = new URL(request.url);
@@ -219,7 +234,7 @@ export async function handleStoreApi(request, env) {
       return Response.json({ items, categories: cats }, { headers: publicHeaders });
     }
     const imagePrefix = '/api/store/images/';
-    if (url.pathname.startsWith(imagePrefix)) return serveStoreImage(request, env, owner, url.pathname.slice(imagePrefix.length));
+    if (url.pathname.startsWith(imagePrefix)) return await serveStoreImage(env, owner, url.pathname.slice(imagePrefix.length));
     const prefix = '/api/store/products/';
     if (url.pathname.startsWith(prefix)) {
       let slug;
@@ -235,19 +250,31 @@ export async function handleStoreApi(request, env) {
   }
 }
 
-async function serveStoreImage(request, env, owner, key) {
-  if (!/^products\/[a-f0-9]{16}\/[0-9a-f-]{36}\.(?:jpg|png|webp)$/.test(key)) {
-    return new Response(null, { status: 404, headers: publicHeaders });
-  }
+async function serveStoreImage(env, owner, key) {
+  if (!imageKeyPattern.test(key)) return new Response(null, { status: 404, headers: publicHeaders });
   const row = await statement(env.DB, `SELECT image_type AS imageType FROM products WHERE owner = ? AND image_key = ?
-    AND status = 'active' AND store_enabled = 1 LIMIT 1`, owner, key).first();
-  if (!row || !env.PRODUCT_IMAGES) return new Response(null, { status: 404, headers: publicHeaders });
-  const object = await env.PRODUCT_IMAGES.get(key);
-  if (!object?.body) return new Response(null, { status: 404, headers: publicHeaders });
+    AND status = 'active' AND store_enabled = 1
+    UNION ALL
+    SELECT gallery.image_type AS imageType FROM product_gallery_images gallery JOIN products p
+      ON p.owner = gallery.owner AND p.id = gallery.product_id
+      WHERE gallery.owner = ? AND gallery.image_key = ? AND p.status = 'active' AND p.store_enabled = 1
+    LIMIT 1`, owner, key, owner, key).first();
+  return imageResponse(env.PRODUCT_IMAGES, row?.imageType, key, publicHeaders);
+}
+
+async function imageResponse(bucket, type, key, headers) {
+  if (!type || !bucket) return new Response(null, { status: 404, headers });
+  const object = await bucket.get(key);
+  if (!object?.body) return new Response(null, { status: 404, headers });
   return new Response(object.body, { headers: {
-    ...publicHeaders, 'Cache-Control': 'public, max-age=31536000, immutable', 'Content-Type': row.imageType,
-    'Content-Disposition': 'inline', 'Cross-Origin-Resource-Policy': 'same-site',
+    ...headers, 'Content-Type': type, 'Content-Disposition': 'inline', 'Cross-Origin-Resource-Policy': 'same-site',
   } });
+}
+
+async function deleteImageObject(bucket, key) {
+  if (!key) return;
+  try { await bucket.delete(key); }
+  catch (error) { console.error('KORE image cleanup', error.name); }
 }
 
 function detectedImage(bytes) {
@@ -266,15 +293,33 @@ export async function handleAdminImage(request, env, owner) {
   try {
     const productId = id(url.searchParams.get('product'));
     if (!db || !bucket) return Response.json({ error: 'Armazenamento de imagens não configurado.' }, { status: 503, headers: privateHeaders });
-    const product = await statement(db, 'SELECT image_key AS imageKey FROM products WHERE owner = ? AND id = ?', owner, productId).first();
+    const galleryKey = url.searchParams.get('image');
+    if (galleryKey !== null && !imageKeyPattern.test(galleryKey)) throw new InputError('Imagem inválida.');
+    const product = await statement(db, 'SELECT image_key AS imageKey, image_type AS imageType FROM products WHERE owner = ? AND id = ?', owner, productId).first();
     if (!product) return Response.json({ error: 'Produto não encontrado.' }, { status: 404, headers: privateHeaders });
+    if (request.method === 'GET') {
+      const image = galleryKey === null ? product : await statement(db, `SELECT image_key AS imageKey, image_type AS imageType
+        FROM product_gallery_images WHERE owner = ? AND product_id = ? AND image_key = ?`, owner, productId, galleryKey).first();
+      return await imageResponse(bucket, image?.imageType, image?.imageKey, privateHeaders);
+    }
+    const origin = request.headers.get('origin');
+    if (request.headers.get('sec-fetch-site') === 'cross-site' || (origin && origin !== url.origin)) {
+      throw new InputError('Requisição inválida.', 415);
+    }
     if (request.method === 'DELETE') {
-      if (request.headers.get('sec-fetch-site') === 'cross-site') throw new InputError('Requisição inválida.', 415);
-      await statement(db, 'UPDATE products SET image_key = NULL, image_type = NULL WHERE owner = ? AND id = ?', owner, productId).run();
-      if (product.imageKey) await bucket.delete(product.imageKey);
+      const removed = galleryKey === null
+        ? await statement(db, 'UPDATE products SET image_key = NULL, image_type = NULL WHERE owner = ? AND id = ? AND image_key IS ?',
+          owner, productId, product.imageKey).run()
+        : await statement(db, 'DELETE FROM product_gallery_images WHERE owner = ? AND product_id = ? AND image_key = ?',
+          owner, productId, galleryKey).run();
+      if (removed.meta.changes) await deleteImageObject(bucket, galleryKey || product.imageKey);
+      else if (!galleryKey) throw new InputError('A imagem foi alterada. Atualize o produto e tente novamente.', 409);
       return Response.json({ ok: true }, { headers: privateHeaders });
     }
-    if (request.method !== 'POST') return Response.json({ error: 'Método indisponível.' }, { status: 405, headers: privateHeaders });
+    if (request.method !== 'POST' || galleryKey !== null) {
+      return Response.json({ error: 'Método indisponível.' }, { status: 405, headers: privateHeaders });
+    }
+    const gallery = url.searchParams.get('slot') === 'gallery';
     const declared = Number(request.headers.get('content-length'));
     if (!Number.isSafeInteger(declared) || declared < 1 || declared > 3 * 1024 * 1024) {
       throw new InputError('A imagem deve ter até 3 MB.', 413);
@@ -288,21 +333,26 @@ export async function handleAdminImage(request, env, owner) {
     const ownerHash = Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(owner))))
       .slice(0, 8).map(value => value.toString(16).padStart(2, '0')).join('');
     const key = 'products/' + ownerHash + '/' + crypto.randomUUID() + '.' + image[1];
-    await bucket.put(key, buffer, { httpMetadata: { contentType: image[0], cacheControl: 'public, max-age=31536000, immutable' } });
+    await bucket.put(key, buffer, { httpMetadata: { contentType: image[0] } });
     let saved;
     try {
-      saved = await statement(db, 'UPDATE products SET image_key = ?, image_type = ? WHERE owner = ? AND id = ?',
-        key, image[0], owner, productId).run();
+      saved = gallery
+        ? await statement(db, `INSERT INTO product_gallery_images (owner, product_id, image_key, image_type, created_at)
+          SELECT ?, ?, ?, ?, ? WHERE (SELECT count(*) FROM product_gallery_images WHERE owner = ? AND product_id = ?) < ?`,
+          owner, productId, key, image[0], new Date().toISOString(), owner, productId, maxGalleryImages).run()
+        : await statement(db, 'UPDATE products SET image_key = ?, image_type = ? WHERE owner = ? AND id = ? AND image_key IS ?',
+          key, image[0], owner, productId, product.imageKey).run();
     } catch (error) {
-      await bucket.delete(key);
+      await deleteImageObject(bucket, key);
       throw error;
     }
     if (!saved.meta.changes) {
-      await bucket.delete(key);
-      return Response.json({ error: 'Produto não encontrado.' }, { status: 404, headers: privateHeaders });
+      await deleteImageObject(bucket, key);
+      throw new InputError(gallery ? 'A galeria aceita até cinco fotos adicionais.' :
+        'A imagem foi alterada. Atualize o produto e tente novamente.', 409);
     }
-    if (product.imageKey) await bucket.delete(product.imageKey);
-    return Response.json({ ok: true }, { headers: privateHeaders });
+    if (!gallery) await deleteImageObject(bucket, product.imageKey);
+    return Response.json({ ok: true, imageKey: key }, { headers: privateHeaders });
   } catch (error) {
     if (error instanceof InputError) return Response.json({ error: error.message }, { status: error.status, headers: privateHeaders });
     console.error('KORE image upload', error.name, error.code || 'storage_error');
@@ -310,7 +360,7 @@ export async function handleAdminImage(request, env, owner) {
   }
 }
 
-export async function sitemapXml(env, origin) {
+export async function sitemapXml(env, origin, method) {
   if (!env.DB || !storeOwner(env)) return new Response('Loja não configurada.', { status: 503, headers: privateHeaders });
   const owner = storeOwner(env);
   const rows = await statement(env.DB, `SELECT slug FROM products WHERE owner = ? AND status = 'active'
@@ -318,27 +368,25 @@ export async function sitemapXml(env, origin) {
   const urls = [origin, ...rows.results.map(row => origin.replace(/\/$/, '') + '/produto/' + encodeURIComponent(row.slug))];
   const body = '<?xml version="1.0" encoding="UTF-8"?><urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">' +
     urls.map(value => '<url><loc>' + value.replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;') + '</loc></url>').join('') + '</urlset>';
-  return new Response(body, { headers: { 'Content-Type': 'application/xml; charset=utf-8', 'Cache-Control': 'public, max-age=300' } });
+  return new Response(method === 'HEAD' ? null : body, { headers: { ...publicHeaders, 'Content-Type': 'application/xml; charset=utf-8' } });
 }
 
-export function seoProductResponse(product, shell, origin) {
-  const escape = value => String(value || '').replaceAll('&', '&amp;').replaceAll('"', '&quot;').replaceAll('<', '&lt;').replaceAll('>', '&gt;');
-  const title = escape(product.name + ' | KORE Motopeças');
-  const description = escape((product.descriptionShort || product.name + ' · Peça e acessório para motocicleta na KORE.').slice(0, 170));
-  const canonical = escape(origin.replace(/\/$/, '') + '/produto/' + encodeURIComponent(product.slug));
-  const productData = JSON.stringify({
-    '@context': 'https://schema.org', '@type': 'Product', name: product.name, sku: product.sku,
-    description: product.descriptionShort || product.description || product.name,
-    ...(product.imageUrl ? { image: origin.replace(/\/$/, '') + product.imageUrl } : {}),
-    offers: {
-      '@type': 'Offer', priceCurrency: 'BRL', price: (product.salePrice / 100).toFixed(2),
-      ...(product.availability === 'own' ? { availability: 'https://schema.org/InStock' } : {}),
-      url: origin.replace(/\/$/, '') + '/produto/' + encodeURIComponent(product.slug),
-    },
-  }).replaceAll('<', '\\u003c').replaceAll('>', '\\u003e').replaceAll('&', '\\u0026');
-  return shell.replaceAll('%%TITLE%%', title).replaceAll('%%DESCRIPTION%%', description).replaceAll('%%CANONICAL%%', canonical)
-    .replaceAll('%%OG_IMAGE%%', escape(product.imageUrl ? origin.replace(/\/$/, '') + product.imageUrl : ''))
-    .replaceAll('%%PRODUCT_JSONLD%%', productData);
+export function escapeHtml(value) {
+  return String(value).replaceAll('&', '&amp;').replaceAll('"', '&quot;').replaceAll('<', '&lt;').replaceAll('>', '&gt;');
 }
 
-export { storeOwner };
+function configuredOrigin(env) {
+  try {
+    const url = new URL(env.KORE_STORE_ORIGIN);
+    if (url.protocol === 'https:' && url.href === url.origin + '/') return url.origin;
+  } catch { /* A canonical domain is optional in development. */ }
+  return '';
+}
+
+export function storeOrigin(env, url) {
+  return configuredOrigin(env) || url.origin;
+}
+
+export function storeIndexable(env) {
+  return env.KORE_STORE_INDEX === '1' && Boolean(configuredOrigin(env));
+}

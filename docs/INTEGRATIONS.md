@@ -2,7 +2,7 @@
 
 ## Imagens — Cloudflare R2
 
-Produção usa um bucket privado com binding `PRODUCT_IMAGES`; o Worker atende uploads e leituras. Desenvolvimento salva os objetos em `.local/product-images/` e não precisa de conta externa. O código não grava Base64 no D1.
+Produção usa um bucket privado com binding `PRODUCT_IMAGES`; o Worker atende uploads e leituras. Desenvolvimento salva os objetos em `.local/product-images/` e não precisa de conta externa. O D1 guarda somente chaves e tipos. Cada peça pode ter uma foto principal e até cinco fotos adicionais.
 
 Para habilitar: crie um bucket, defina `KORE_IMAGES_BUCKET` antes de `npm run build`, confira o binding `PRODUCT_IMAGES` no `dist/server/wrangler.json` e publique no Worker certo. Se não houver binding, o painel recebe erro explícito e a operação de upload não grava arquivo.
 

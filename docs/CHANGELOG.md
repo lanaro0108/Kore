@@ -1,5 +1,12 @@
 # Registro de mudanças
 
+## Fase 1 — revisão
+
+- Loja redesenhada com o cabeçalho e a paleta do painel, banner ilustrativo de motopeças, seletor de compatibilidade e filtros que recolhem em telas pequenas.
+- Galeria com foto principal preservada e até cinco fotos adicionais. O painel permite destacar itens, e o catálogo oferece seleção de destaques e ordenação por data de cadastro.
+- Metadados e conteúdo inicial por produto, bloqueio de indexação até ativação e cache desabilitado para leituras sujeitas a despublicação.
+- Repetição idempotente do cadastro de produtos com OEM e aplicações, proteção de identidade do host público e validação das operações de imagem.
+
 ## Fase 0/1 — catálogo público e gestão integrada
 
 - Adicionadas visão de arquitetura, auditoria, modelo de dados, segurança, privacidade, integração, testes, roadmap e implantação.

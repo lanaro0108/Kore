@@ -54,7 +54,7 @@ export async function demoFetch(path, options) {
   if (url.pathname.startsWith('/api/store/')) {
     const owner = JSON.stringify(['public-demo', 'demo-motos']);
     await ensureDemo(db, owner);
-    return handleStoreApi(request, { DB: db, KORE_STORE_OWNER: owner });
+    return handleStoreApi(request, { DB: db, KORE_STORE_OWNER: owner }, { demo: true });
   }
   return handleApi(request, { DB: db });
 }

@@ -67,3 +67,18 @@ O fluxo usa venda existente com um item e dados fiscais fornecidos no formulári
 - `npm run check`: passou com as verificações ampliadas de catálogo, compatibilidade, publicação, imagens, disponibilidade, importação, isolamento e NF-e simulada.
 - `npm run dev`: abriu `/` e `/admin`; `/api/store/catalog` respondeu HTTP 200 com total zero antes do cadastro de produtos publicados.
 - `git diff --check`: passou. A revisão visual em navegador e os testes de integração remota seguem pendentes.
+
+## Revisão do commit `06986d5`
+
+O checkout inicial estava em `ae8f8a2` e limpo. Seus testes existentes passaram antes da atualização. O checkout foi atualizado por fast-forward para a `main` do GitHub em `06986d5`, que já continha a primeira implementação da Fase 1. A estrutura atual inclui `client/storefront.jsx`, `server/store.mjs` e `0003_storefront.sql`. No painel local, o SQLite é `node:sqlite`; `sql.js` é usado na demonstração dentro do navegador.
+
+| Gravidade | Achado na revisão | Correção |
+|---|---|---|
+| Alta | A imagem de um item despublicado podia continuar no cache por um ano. | O Worker consulta o estado de publicação a cada leitura da imagem e envia `no-store`. Se a versão antiga tiver sido publicada, limpe o cache de imagens no Cloudflare durante a troca. |
+| Alta | Um owner de demonstração podia ser configurado como fonte do catálogo hospedado. | O catálogo hospedado aceita exclusivamente owner live. O catálogo fictício passa seu contexto explicitamente no navegador. |
+| Média | Metadados genéricos eram substituídos antes de renderizar os dados do produto. Ambientes de demonstração e homologação podiam ser indexados. | Metadados, dados estruturados e conteúdo inicial do produto são gerados juntos. Indexação exige origem HTTPS canônica e ativação explícita. |
+| Média | A repetição de um cadastro com OEMs ou aplicações podia falhar ao tentar inserir novamente as relações. | A criação usa o identificador da requisição e uma transação. Cadastros já concluídos podem ser repetidos sem alterar o produto. |
+| Média | Uma única imagem limitava a apresentação da peça. | A foto principal permanece compatível com os cadastros anteriores. A migração `0004_store_merchandising.sql` adiciona galeria e destaques. |
+| Média | Faltava validação do fluxo completo da loja em um navegador. | A lista de validação está em [TESTING.md](TESTING.md). |
+
+`npm ci`, `npm run build` e `npm run check` passaram na linha de base `ae8f8a2` e na versão `06986d5` antes das mudanças desta revisão. `npm audit` encontrou zero vulnerabilidades conhecidas no lockfile consultado. Access, D1, R2, WhatsApp e Focus NFe com configurações comerciais exigem homologação externa.
