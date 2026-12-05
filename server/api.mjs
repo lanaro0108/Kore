@@ -3,6 +3,7 @@ import { ensureDemo } from './demo.mjs';
 import { id, InputError, str } from './input.mjs';
 import { importQueries, importQuotes } from './imports.mjs';
 import { fiscalInfo, handleInvoice, invoiceSummaries } from './invoices.mjs';
+import { handleAdminImage } from './store.mjs';
 
 const supplierStatuses = new Set(['active', 'inactive']);
 const saleStatuses = new Set(['received', 'paid', 'ordered', 'shipped', 'delivered', 'cancelled']);
@@ -41,7 +42,9 @@ async function snapshot(db, owner, range) {
   const results = await db.batch([
     query(db, `SELECT id, name, document, contact, email, phone, website, lead_days AS leadDays, status
       FROM suppliers WHERE owner = ? ORDER BY name COLLATE NOCASE`, owner),
-    query(db, `SELECT id, name, sku, category, sale_price AS salePrice, status
+    query(db, `SELECT id, name, sku, category, sale_price AS salePrice, status, description_short AS descriptionShort,
+      description, manufacturer, manufacturer_code AS manufacturerCode, slug, image_key AS imageKey,
+      own_stock AS ownStock, store_enabled AS storeEnabled
       FROM products WHERE owner = ? ORDER BY name COLLATE NOCASE`, owner),
     query(db, `SELECT o.product_id AS productId, o.supplier_id AS supplierId, p.amount, p.stock,
       p.observed_day AS day, p.created_at AS recordedAt
@@ -76,10 +79,25 @@ async function snapshot(db, owner, range) {
       FROM sales WHERE owner = ? ORDER BY sold_day DESC, created_at DESC, number DESC`, owner),
     invoiceSummaries(db, owner),
     ...importQueries(db, owner, range.end),
+    query(db, 'SELECT product_id AS productId, code FROM product_oems WHERE owner = ? ORDER BY product_id, code COLLATE NOCASE', owner),
+    query(db, `SELECT f.product_id AS productId, m.make, m.model, m.version, f.year_from AS yearFrom,
+      f.year_to AS yearTo, f.notes FROM product_fitments f JOIN motorcycles m
+      ON m.owner = f.owner AND m.id = f.motorcycle_id WHERE f.owner = ?
+      ORDER BY f.product_id, m.make COLLATE NOCASE, m.model COLLATE NOCASE, f.year_from`, owner),
   ]);
-  const [suppliers, products, offers, changes, sales, invoices, imports, dayImports, supplierCodes, missingQuotes] =
+  const [suppliers, products, offers, changes, sales, invoices, imports, dayImports, supplierCodes, missingQuotes, importMappings, oems, fitments] =
     results.map(result => result.results);
-  return { suppliers, products, offers, changes, sales, invoices, imports, dayImports, supplierCodes, missingQuotes, range };
+  const codesByProduct = new Map();
+  for (const item of oems) codesByProduct.set(item.productId, [...(codesByProduct.get(item.productId) || []), item.code]);
+  const fitmentsByProduct = new Map();
+  for (const item of fitments) fitmentsByProduct.set(item.productId, [...(fitmentsByProduct.get(item.productId) || []), {
+    make: item.make, model: item.model, version: item.version, yearFrom: item.yearFrom, yearTo: item.yearTo, notes: item.notes,
+  }]);
+  for (const product of products) {
+    product.oemCodes = codesByProduct.get(product.id) || [];
+    product.fitments = fitmentsByProduct.get(product.id) || [];
+  }
+  return { suppliers, products, offers, changes, sales, invoices, imports, dayImports, supplierCodes, missingQuotes, importMappings, range };
 }
 
 async function priceHistory(db, owner, url) {
@@ -125,27 +143,85 @@ function priceStatements(db, owner, product, supplier, requestId, form, now) {
   ];
 }
 
-async function productMutation(db, owner, form, requestId, edit, now) {
+function productSlug(name, sku) {
+  const normalize = value => String(value || '').normalize('NFD').replace(/[\u0300-\u036f]/g, '')
+    .toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '').slice(0, 65);
+  return (normalize(name) || 'peca') + '-' + (normalize(sku) || 'kore');
+}
+
+async function motorcycleKey(make, model, version) {
+  const input = new TextEncoder().encode(JSON.stringify([make, model, version]));
+  const digest = new Uint8Array(await crypto.subtle.digest('SHA-256', input));
+  const suffix = Array.from(digest.slice(0, 20), value => value.toString(16).padStart(2, '0')).join('');
+  return 'moto-' + suffix;
+}
+
+async function extendedProductMutation(db, owner, form, requestId, edit, now) {
+  const productId = edit ? id(form.id) : requestId;
   const details = [
     str(form.name, 'o nome do produto', 120, true),
-    str(form.sku, 'o SKU', 55, true),
-    str(form.category, 'Categoria', 70),
+    str(form.sku, 'SKU', 55, true),
+    str(form.category, 'a categoria', 70),
     integer(form.salePrice, 'preço de venda'),
     checkedStatus(form.status, supplierStatuses),
   ];
-  if (edit) {
-    const result = await query(db, `UPDATE products SET name = ?, sku = ?, category = ?, sale_price = ?, status = ?
-      WHERE owner = ? AND id = ?`, ...details, owner, id(form.id)).run();
-    if (!result.meta.changes) throw new InputError('Produto não encontrado.', 404);
-  } else {
-    const statements = [
-      query(db, `INSERT INTO products (owner, id, name, sku, category, sale_price, status, created_at)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT (owner, id) DO NOTHING`,
-        owner, requestId, ...details, now),
-    ];
-    if (form.supplierId) statements.push(...priceStatements(db, owner, requestId, id(form.supplierId), requestId, form, now));
-    await db.batch(statements);
+  const descriptionShort = str(form.descriptionShort, 'a descrição resumida', 240);
+  const description = str(form.description, 'a descrição completa', 5000);
+  const manufacturer = str(form.manufacturer, 'a marca da peça', 100);
+  const manufacturerCode = str(form.manufacturerCode, 'o código do fabricante', 90);
+  const ownStock = integer(form.ownStock ?? 0, 'o estoque próprio', { max: 9999999 });
+  const storeEnabled = form.storeEnabled === true ? 1 : 0;
+  const oemCodes = Array.isArray(form.oemCodes) ? form.oemCodes : [];
+  if (oemCodes.length > 30) throw new InputError('Cadastre até 30 códigos OEM por produto.');
+  const checkedOems = [...new Set(oemCodes.map(value => str(value, 'o código OEM', 90, true).toUpperCase()))];
+  const fitments = Array.isArray(form.fitments) ? form.fitments : [];
+  if (fitments.length > 100) throw new InputError('Cadastre até 100 aplicações por produto.');
+  const checkedFitments = [];
+  const seen = new Set();
+  for (const fitment of fitments) {
+    if (!fitment || typeof fitment !== 'object') throw new InputError('Confira uma aplicação de motocicleta.');
+    const make = str(fitment.make, 'a marca da motocicleta', 80, true);
+    const model = str(fitment.model, 'o modelo da motocicleta', 100, true);
+    const version = str(fitment.version, 'a versão da motocicleta', 100, true);
+    const yearFrom = integer(fitment.yearFrom, 'o ano inicial', { min: 1885, max: 2100 });
+    const yearTo = integer(fitment.yearTo, 'o ano final', { min: 1885, max: 2100 });
+    if (yearFrom > yearTo) throw new InputError('O ano inicial deve ser menor ou igual ao ano final.');
+    const notes = str(fitment.notes, 'a observação de compatibilidade', 240);
+    const key = JSON.stringify([make.toLocaleLowerCase('pt-BR'), model.toLocaleLowerCase('pt-BR'), version.toLocaleLowerCase('pt-BR'), yearFrom, yearTo]);
+    if (seen.has(key)) throw new InputError('Essa aplicação foi informada mais de uma vez.');
+    seen.add(key);
+    checkedFitments.push({ make, model, version, yearFrom, yearTo, notes });
   }
+  let slug = productSlug(details[0], details[1]);
+  if (edit) {
+    const existing = await query(db, 'SELECT slug FROM products WHERE owner = ? AND id = ?', owner, productId).first();
+    if (!existing) throw new InputError('Produto não encontrado.', 404);
+    slug = existing.slug || slug;
+  }
+  const statements = edit ? [
+    query(db, `UPDATE products SET name = ?, sku = ?, category = ?, sale_price = ?, status = ?,
+      description_short = ?, description = ?, manufacturer = ?, manufacturer_code = ?, own_stock = ?, store_enabled = ?, slug = ?
+      WHERE owner = ? AND id = ?`, ...details, descriptionShort, description, manufacturer, manufacturerCode,
+      ownStock, storeEnabled, slug, owner, productId),
+    query(db, 'DELETE FROM product_oems WHERE owner = ? AND product_id = ?', owner, productId),
+    query(db, 'DELETE FROM product_fitments WHERE owner = ? AND product_id = ?', owner, productId),
+  ] : [
+    query(db, `INSERT INTO products (owner, id, name, sku, category, sale_price, status, created_at,
+      description_short, description, manufacturer, manufacturer_code, own_stock, store_enabled, slug)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT (owner, id) DO NOTHING`,
+      owner, productId, ...details, now, descriptionShort, description, manufacturer, manufacturerCode, ownStock, storeEnabled, slug),
+  ];
+  for (const code of checkedOems) statements.push(query(db,
+    'INSERT INTO product_oems (owner, product_id, code) VALUES (?, ?, ?)', owner, productId, code));
+  for (const fitment of checkedFitments) {
+    const motorcycleId = await motorcycleKey(fitment.make, fitment.model, fitment.version);
+    statements.push(query(db, `INSERT INTO motorcycles (owner, id, make, model, version) VALUES (?, ?, ?, ?, ?)
+      ON CONFLICT (owner, make, model, version) DO NOTHING`, owner, motorcycleId, fitment.make, fitment.model, fitment.version));
+    statements.push(query(db, `INSERT INTO product_fitments (owner, product_id, motorcycle_id, year_from, year_to, notes)
+      VALUES (?, ?, ?, ?, ?, ?)`, owner, productId, motorcycleId, fitment.yearFrom, fitment.yearTo, fitment.notes));
+  }
+  if (!edit && form.supplierId) statements.push(...priceStatements(db, owner, productId, id(form.supplierId), requestId, form, now));
+  await db.batch(statements);
 }
 
 async function newSale(db, owner, form, requestId, now) {
@@ -179,7 +255,7 @@ async function mutate(db, owner, body) {
       return supplierMutation(db, owner, form, requestId, body.action === 'supplier.update', now);
     case 'product.create':
     case 'product.update':
-      return productMutation(db, owner, form, requestId, body.action === 'product.update', now);
+      return extendedProductMutation(db, owner, form, requestId, body.action === 'product.update', now);
     case 'price.record':
       return db.batch(priceStatements(db, owner, id(form.productId), id(form.supplierId), requestId, form, now));
     case 'sale.create':
@@ -208,6 +284,7 @@ export async function handleApi(request, env) {
     if (!Object.hasOwn(keys, mode)) throw new InputError('Ambiente inválido.');
     const owner = JSON.stringify([identity, keys[mode]]);
     if (mode === 'demo') await ensureDemo(db, owner);
+    if (url.pathname === '/api/product-image') return await handleAdminImage(request, env, owner);
     if (url.pathname === '/api/invoices') return await handleInvoice(request, env, owner, mode);
     if (url.pathname === '/api/imports') return Response.json(await importQuotes(request, db, owner), { headers: noStore });
     if (request.method === 'GET') {
@@ -217,7 +294,8 @@ export async function handleApi(request, env) {
         snapshot(db, owner, range),
         query(db, 'SELECT 1 FROM workspaces WHERE owner = ?', JSON.stringify([identity, 'demo'])).first(),
       ]);
-      return Response.json({ ...data, legacyDemo: Boolean(legacy), fiscal: fiscalInfo(env, mode) }, { headers: noStore });
+      return Response.json({ ...data, legacyDemo: Boolean(legacy), fiscal: fiscalInfo(env, mode),
+        ...(mode === 'live' ? { storeOwner: owner } : {}) }, { headers: noStore });
     }
     if (request.method === 'POST' && url.pathname === '/api/workspace') {
       if (request.headers.get('sec-fetch-site') === 'cross-site' ||

@@ -59,9 +59,10 @@ export function Imports({ data, mode, onImported, openReport }) {
   const pending = rows.filter(row => row.issue).length;
   const canImport = source && day && validColumns && rows.length && !pending && !loading && !busy;
 
-  function loadSheet(value) {
+  function loadSheet(value, supplierId = source) {
     setSheet(value);
-    setColumns(guessColumns(value.headers));
+    const saved = data.importMappings?.find(mapping => mapping.supplierId === supplierId);
+    setColumns(saved ? { code: saved.code, amount: saved.amount, stock: saved.stock } : guessColumns(value.headers));
     setAssociations({});
     setResult(null);
   }
@@ -100,6 +101,10 @@ export function Imports({ data, mode, onImported, openReport }) {
     setSource(value);
     setAssociations({});
     setResult(null);
+    if (sheet) {
+      const saved = data.importMappings?.find(mapping => mapping.supplierId === value);
+      setColumns(saved ? { code: saved.code, amount: saved.amount, stock: saved.stock } : guessColumns(sheet.headers));
+    }
   }
 
   async function submit(event) {
@@ -111,7 +116,7 @@ export function Imports({ data, mode, onImported, openReport }) {
       const response = await apiFetch('/api/imports?mode=' + encodeURIComponent(mode), {
         method: 'POST', headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          supplierId: source, day, complete, fileName: sheet.name,
+          supplierId: source, day, complete, fileName: sheet.name, columns,
           rows: rows.map(({ code, productId, amount, stock }) => ({ code, productId, amount, stock })),
         }),
       });

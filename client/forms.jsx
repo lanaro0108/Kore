@@ -56,15 +56,36 @@ function PriceNumbers({ latest, initialDay }) {
 function ProductFields({ record, data }) {
   const [supplier, setSupplier] = useState('');
   return <>
-    <Field label="Nome do produto"><input name="name" autoFocus required maxLength={120} defaultValue={record?.name} placeholder="Ex. Hub USB-C 7 em 1"/></Field>
+    <Field label="Nome do produto"><input name="name" autoFocus required maxLength={120} defaultValue={record?.name} placeholder="Ex. Pastilha de freio dianteira"/></Field>
     <div className="field-row">
-      <Field label="SKU"><input name="sku" required maxLength={55} defaultValue={record?.sku} placeholder="Ex. TEC-001"/></Field>
-      <Field label="Categoria"><input name="category" maxLength={70} defaultValue={record?.category} placeholder="Ex. Eletrônicos"/></Field>
+      <Field label="SKU interno"><input name="sku" required maxLength={55} defaultValue={record?.sku} placeholder="Ex. FRE-001"/></Field>
+      <Field label="Categoria"><input name="category" maxLength={70} defaultValue={record?.category} placeholder="Ex. Freios"/></Field>
     </div>
+    <div className="field-row">
+      <Field label="Marca da peça"><input name="manufacturer" maxLength={100} defaultValue={record?.manufacturer} placeholder="Marca informada no produto"/></Field>
+      <Field label="Código do fabricante"><input name="manufacturerCode" maxLength={90} defaultValue={record?.manufacturerCode}/></Field>
+    </div>
+    <Field label="Descrição resumida"><input name="descriptionShort" maxLength={240} defaultValue={record?.descriptionShort}/></Field>
+    <Field label="Descrição completa"><textarea name="description" rows="4" maxLength={5000} defaultValue={record?.description}/></Field>
+    <Field label="Códigos OEM (um por linha)"><textarea name="oemCodes" rows="3" maxLength={2800} defaultValue={(record?.oemCodes || []).join('\n')}/></Field>
     <div className="field-row">
       <MoneyField label="Preço de venda" name="salePrice" defaultValue={moneyInput(record?.salePrice)}/>
       <Status value={record?.status}/>
     </div>
+    <Field label="Estoque próprio confirmado"><input type="number" name="ownStock" min="0" max="9999999" required defaultValue={record?.ownStock ?? 0}/></Field>
+    <label className="sheet-complete product-publish">
+      <input type="checkbox" name="storeEnabled" defaultChecked={Boolean(record?.storeEnabled)}/>
+      <span><strong>Publicar na loja</strong><small>Somente produtos ativos e publicados aparecem no catálogo.</small></span>
+    </label>
+    <Field label="Aplicações verificadas (uma por linha)"><textarea name="fitments" rows="4" maxLength="12000"
+      defaultValue={(record?.fitments || []).map(item => [item.make, item.model, item.version, item.yearFrom, item.yearTo, item.notes].join(' | ')).join('\n')}
+      placeholder="Honda | CG 160 | Fan | 2016 | 2020 | Confirmar encaixe"/>
+      <small>Formato: marca | modelo | versão | ano inicial | ano final | observação. Cadastre apenas aplicações verificadas.</small>
+    </Field>
+    <Field label="Imagem do produto (JPEG, PNG ou WebP, até 3 MB)"><input type="file" name="image" accept="image/jpeg,image/png,image/webp"/>
+      {record?.imageKey && <label className="sheet-complete product-image-remove"><input type="checkbox" name="removeImage"/>
+        <span><strong>Remover imagem atual</strong></span></label>}
+    </Field>
     {!record && data.suppliers.length > 0 && <div className="form-section">
       <h3>Preço inicial de fornecedor</h3>
       <Field label="Fornecedor"><SelectControl name="supplierId" value={supplier} onChange={event => setSupplier(event.target.value)}>
@@ -198,11 +219,22 @@ const formTitles = {
   saleStatus: ['Editar pedido', 'Editar pedido', 'Pedido atualizado'],
 };
 
-function prepare(kind, form, record) {
+function prepare(kind, form, record, savedId) {
   const raw = Object.fromEntries(form.entries());
   const values = { ...raw };
   if (kind === 'supplier') values.leadDays = raw.leadDays === '' ? null : Number(raw.leadDays);
-  if (kind === 'product') values.salePrice = centsFromInput(raw.salePrice, 'preço de venda');
+  if (kind === 'product') {
+    values.salePrice = centsFromInput(raw.salePrice, 'preço de venda');
+    values.ownStock = Number(raw.ownStock);
+    values.storeEnabled = form.get('storeEnabled') === 'on';
+    values.oemCodes = String(raw.oemCodes || '').split(/\r?\n/).map(value => value.trim()).filter(Boolean);
+    values.fitments = String(raw.fitments || '').split(/\r?\n/).map(line => line.trim()).filter(Boolean).map(line => {
+      const [make = '', model = '', version = '', yearFrom = '', yearTo = '', ...notes] = line.split('|').map(value => value.trim());
+      return { make, model, version, yearFrom: Number(yearFrom), yearTo: Number(yearTo), notes: notes.join(' | ').slice(0, 240) };
+    });
+    values.removeImage = form.get('removeImage') === 'on';
+    delete values.image;
+  }
   if (kind === 'price' || (kind === 'product' && raw.supplierId)) {
     values.amount = centsFromInput(raw.amount, 'preço de compra');
     values.stock = raw.stock === '' ? null : Number(raw.stock);
@@ -214,18 +246,44 @@ function prepare(kind, form, record) {
     values.fees = centsFromInput(raw.fees, 'taxas');
     values.quantity = Number(raw.quantity);
   }
-  if (record?.id) values.id = record.id;
+  if (record?.id || savedId) values.id = record?.id || savedId;
   return values;
+}
+
+async function optimizedImage(file) {
+  if (file.size > 12 * 1024 * 1024) throw new Error('A imagem original deve ter até 12 MB.');
+  if (typeof createImageBitmap !== 'function') {
+    if (file.size > 3 * 1024 * 1024) throw new Error('Este navegador não conseguiu otimizar a imagem. Use um arquivo de até 3 MB.');
+    return file;
+  }
+  let bitmap;
+  try { bitmap = await createImageBitmap(file); }
+  catch { throw new Error('Não foi possível ler a imagem selecionada.'); }
+  try {
+    if (bitmap.width * bitmap.height > 50000000) throw new Error('A imagem tem resolução muito alta.');
+    const scale = Math.min(1, 1800 / Math.max(bitmap.width, bitmap.height));
+    const canvas = document.createElement('canvas');
+    canvas.width = Math.max(1, Math.round(bitmap.width * scale));
+    canvas.height = Math.max(1, Math.round(bitmap.height * scale));
+    const context = canvas.getContext('2d');
+    if (!context) throw new Error('Não foi possível otimizar a imagem.');
+    context.drawImage(bitmap, 0, 0, canvas.width, canvas.height);
+    const output = await new Promise(resolve => canvas.toBlob(resolve, 'image/webp', 0.84));
+    if (output?.type === 'image/webp' && output.size <= 3 * 1024 * 1024) return output;
+    if (file.size <= 3 * 1024 * 1024) return file;
+    throw new Error('A imagem otimizada ainda ultrapassa 3 MB.');
+  } finally { bitmap.close(); }
 }
 
 export function RecordForm({ kind, record, data, mode, onClose, onSaved, open }) {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
+  const [savedId, setSavedId] = useState('');
   const attempted = useRef(null);
   const [createTitle, editTitle, success] = formTitles[kind];
   const showPricePrerequisite = kind === 'price' && (!data.products.length || !data.suppliers.length);
   const showSalePrerequisite = kind === 'sale' && !data.offers.length;
-  const title = kind === 'saleStatus' ? 'Pedido ' + record.number : record?.id ? editTitle : createTitle;
+  const title = kind === 'saleStatus' ? 'Pedido ' + record.number : record?.id || savedId ? editTitle : createTitle;
   const subtitle = kind === 'saleStatus' ? record.customer : {
     supplier: 'Dados comerciais e contato',
     product: 'Identificação e preço de venda',
@@ -238,8 +296,11 @@ export function RecordForm({ kind, record, data, mode, onClose, onSaved, open })
     if (busy) return;
     setError('');
     try {
-      const values = prepare(kind, new FormData(event.currentTarget), record);
-      const action = kind === 'price' ? 'price.record' : kind === 'saleStatus' ? 'sale.update' : kind + '.' + (record?.id ? 'update' : 'create');
+      const formData = new FormData(event.currentTarget);
+      const image = kind === 'product' ? formData.get('image') : null;
+      const values = prepare(kind, formData, record, savedId);
+      const isEdit = Boolean(record?.id || savedId);
+      const action = kind === 'price' ? 'price.record' : kind === 'saleStatus' ? 'sale.update' : kind + '.' + (isEdit ? 'update' : 'create');
       const key = JSON.stringify([action, values]);
       if (attempted.current?.key !== key) attempted.current = { key, id: crypto.randomUUID() };
       setBusy(true);
@@ -249,6 +310,22 @@ export function RecordForm({ kind, record, data, mode, onClose, onSaved, open })
       });
       const payload = await response.json();
       if (!response.ok) throw new Error(payload.error || 'Tente novamente.');
+      if (kind === 'product') {
+        const productId = record?.id || savedId || attempted.current.id;
+        setSavedId(productId);
+        if (image instanceof File && image.size) {
+          const optimized = await optimizedImage(image);
+          const upload = await apiFetch('/api/product-image?mode=' + encodeURIComponent(mode) + '&product=' + encodeURIComponent(productId), {
+            method: 'POST', headers: { 'Content-Type': optimized.type }, body: optimized,
+          });
+          const uploadResult = await upload.json();
+          if (!upload.ok) throw new Error(uploadResult.error || 'Produto salvo. Não foi possível enviar a imagem.');
+        } else if (values.removeImage) {
+          const remove = await apiFetch('/api/product-image?mode=' + encodeURIComponent(mode) + '&product=' + encodeURIComponent(productId), { method: 'DELETE' });
+          const removeResult = await remove.json();
+          if (!remove.ok) throw new Error(removeResult.error || 'Produto salvo. Não foi possível remover a imagem.');
+        }
+      }
       onSaved(success);
     } catch (err) {
       setError(err.message || 'Não foi possível salvar o registro.');

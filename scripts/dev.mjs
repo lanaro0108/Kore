@@ -1,6 +1,7 @@
 import { createServer } from 'node:http';
 import { Readable } from 'node:stream';
-import { mkdirSync } from 'node:fs';
+import { createReadStream, existsSync, mkdirSync, unlinkSync, writeFileSync } from 'node:fs';
+import { dirname, resolve, sep } from 'node:path';
 import { parseArgs } from 'node:util';
 import { fileURLToPath } from 'node:url';
 import { buildSite } from './build.mjs';
@@ -17,6 +18,29 @@ const worker = (await import('../dist/server/index.js')).default;
 const stateDir = new URL('../.local/', import.meta.url);
 mkdirSync(stateDir, { recursive: true });
 const database = localDatabase(fileURLToPath(new URL('supplyflow.sqlite', stateDir)));
+const imageDirectory = fileURLToPath(new URL('product-images/', stateDir));
+const imageRoot = resolve(imageDirectory) + sep;
+mkdirSync(imageDirectory, { recursive: true });
+const imageKeyPattern = /^products\/[a-f0-9]{16}\/[0-9a-f-]{36}\.(?:jpg|png|webp)$/;
+const imageBucket = {
+  async put(key, value) {
+    if (!imageKeyPattern.test(key)) throw new Error('Invalid local image key');
+    const target = resolve(imageRoot, ...key.split('/'));
+    if (!target.startsWith(imageRoot)) throw new Error('Invalid local image path');
+    mkdirSync(dirname(target), { recursive: true });
+    writeFileSync(target, value);
+  },
+  async get(key) {
+    if (!imageKeyPattern.test(key)) return null;
+    const target = resolve(imageRoot, ...key.split('/'));
+    if (!target.startsWith(imageRoot) || !existsSync(target)) return null;
+    return { body: Readable.toWeb(createReadStream(target)) };
+  },
+  async delete(key) {
+    if (!imageKeyPattern.test(key)) return;
+    try { unlinkSync(resolve(imageRoot, ...key.split('/'))); } catch { /* An already removed local object is safe to ignore. */ }
+  },
+};
 
 createServer(async (incoming, outgoing) => {
   try {
@@ -28,7 +52,13 @@ createServer(async (incoming, outgoing) => {
       options.duplex = 'half';
     }
     const request = new Request(new URL(incoming.url, 'http://' + incoming.headers.host), options);
-    const response = await worker.fetch(request, { DB: database });
+    const response = await worker.fetch(request, {
+      DB: database,
+      PRODUCT_IMAGES: imageBucket,
+      KORE_STORE_OWNER: process.env.KORE_STORE_OWNER || JSON.stringify(['local-preview', 'live']),
+      KORE_STORE_ORIGIN: 'http://' + (incoming.headers.host || '127.0.0.1:4173'),
+      KORE_WHATSAPP_PHONE: process.env.KORE_WHATSAPP_PHONE || '',
+    });
     outgoing.writeHead(response.status, Object.fromEntries(response.headers));
     if (response.body && incoming.method !== 'HEAD') Readable.fromWeb(response.body).pipe(outgoing);
     else outgoing.end();
@@ -38,5 +68,5 @@ createServer(async (incoming, outgoing) => {
     outgoing.end();
   }
 }).listen(Number(values.port), values.host, () => {
-  console.log('KORE em http://' + values.host + ':' + values.port);
+  console.log('Loja KORE em http://' + values.host + ':' + values.port + ' · painel em /admin');
 });

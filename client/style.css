@@ -254,6 +254,8 @@ tbody tr:hover { background: #fbfbff; }
 .form-field > span { font-size: .875rem; color: #36435e; font-weight: 640; }
 .form-field small { font-size: .75rem; color: var(--muted); }
 .form-field input { width: 100%; }
+.form-field textarea { width: 100%; min-width: 0; padding: 9px 10px; border: 1px solid #e0e4ef; border-radius: 8px; resize: vertical; color: var(--text); background: #fff; font: inherit; font-size: .875rem; line-height: 1.45; }
+.form-field textarea:focus-visible { outline: 2px solid var(--brand-indigo); outline-offset: 2px; }
 .field-row { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
 .money-field { display: flex; align-items: center; min-width: 0; border: 1px solid #e0e4ef; border-radius: 8px; background: #fff; }
 .money-field:focus-within { outline: 2px solid var(--brand-indigo); outline-offset: 2px; }
@@ -546,6 +548,8 @@ tbody tr:hover { background: #fbfbff; }
 .sheet-complete input { width: 18px; height: 18px; accent-color: var(--indigo-action); margin: 0; }
 .sheet-complete span { display: grid; gap: 3px; }
 .sheet-complete small { color: var(--muted); font-size: .8125rem; }
+.product-publish { margin: 1px 0; padding: 10px 12px; border: 1px solid #e2e1f4; border-radius: 7px; background: #f8f7ff; }
+.product-image-remove { margin-top: 8px; }
 .sheet-preview .table-scroll th { border-top: 1px solid var(--line); }
 .sheet-preview .select-control { min-width: 185px; }
 .sheet-submit { display: flex; justify-content: flex-end; }

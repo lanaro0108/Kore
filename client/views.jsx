@@ -91,7 +91,7 @@ export function Products({ data, open }) {
       {rows.length ? <Paginated key={search + supplier + category} rows={rows} unit={['produto', 'produtos']} render={records =>
         <DataTable label="Produtos cadastrados" headers={['Produto', 'Categoria', 'Fornecedores',
           { label: 'Custo de compra', className: 'numeric' }, { label: 'Preço de venda', className: 'numeric' },
-          'Situação', { label: 'Ações', className: 'end' }]}>
+          { label: 'Estoque próprio', className: 'numeric' }, 'Loja', 'Situação', { label: 'Ações', className: 'end' }]}>
           {records.map(product => {
             const offers = data.offersByProduct.get(product.id) || [];
             const best = supplier ? offers.find(offer => offer.supplierId === supplier) : offers[0];
@@ -102,6 +102,9 @@ export function Products({ data, open }) {
                 {offers.length > 1 && <small>{quantityLabel(offers.length, 'oferta', 'ofertas')}</small>}</div> : '—'}</td>
               <td className="numeric">{money(best?.amount)}</td>
               <td className="numeric cell-strong">{money(product.salePrice)}</td>
+              <td className="numeric">{product.ownStock}</td>
+              <td><Tag tone={product.storeEnabled && product.status === 'active' ? 'green' : 'neutral'}>
+                {product.storeEnabled && product.status === 'active' ? 'Publicado' : 'Rascunho'}</Tag></td>
               <td><Tag tone={product.status === 'active' ? 'green' : 'neutral'} dot>{product.status === 'active' ? 'Ativo' : 'Inativo'}</Tag></td>
               <td className="end"><div className="row-actions">
                 <button className="icon-button" onClick={() => open('price', { productId: product.id, supplierId: best?.supplierId })}

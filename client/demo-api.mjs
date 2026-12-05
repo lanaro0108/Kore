@@ -1,5 +1,7 @@
 import initSql from 'sql.js/dist/sql-asm.js';
 import { handleApi } from '../server/api.mjs';
+import { ensureDemo } from '../server/demo.mjs';
+import { handleStoreApi } from '../server/store.mjs';
 import schema from 'virtual:demo-schema';
 
 const database = initSql().then(({ Database }) => {
@@ -49,5 +51,10 @@ export async function demoFetch(path, options) {
   request.headers.set('oai-authenticated-user-id', 'public-demo');
   const db = await database;
   request.signal.throwIfAborted?.();
+  if (url.pathname.startsWith('/api/store/')) {
+    const owner = JSON.stringify(['public-demo', 'demo-motos']);
+    await ensureDemo(db, owner);
+    return handleStoreApi(request, { DB: db, KORE_STORE_OWNER: owner });
+  }
   return handleApi(request, { DB: db });
 }

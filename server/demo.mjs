@@ -97,4 +97,17 @@ export async function ensureDemo(db, owner) {
       .bind(owner, demoSupplier, date, date + 'T12:00:00Z'),
     db.prepare('INSERT OR IGNORE INTO workspaces (owner, initialized_at) VALUES (?, ?)').bind(owner, timestamp),
   ]);
+  await db.batch([
+    ...exampleParts.slice(0, 4).map(part => db.prepare(`UPDATE products SET store_enabled = 1,
+      description_short = 'Item fictício de demonstração. Consulte a aplicação antes de comprar.',
+      description = 'Este cadastro é usado somente para demonstrar a loja KORE e não confirma dados de produto ou compatibilidade.',
+      slug = ? WHERE owner = ? AND id = ?`).bind(
+      part.name.normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '') + '-' + part.sku.toLowerCase(),
+      owner, part.id)),
+    db.prepare(`INSERT INTO motorcycles (owner, id, make, model, version) VALUES (?, 'demo-honda-cg160-fan', 'Honda', 'CG 160', 'Fan')
+      ON CONFLICT (owner, id) DO NOTHING`).bind(owner),
+    db.prepare(`INSERT INTO product_fitments (owner, product_id, motorcycle_id, year_from, year_to, notes)
+      VALUES (?, 'moto-pads', 'demo-honda-cg160-fan', 2016, 2020, 'Exemplo fictício apenas para a demonstração.')
+      ON CONFLICT DO NOTHING`).bind(owner),
+  ]);
 }

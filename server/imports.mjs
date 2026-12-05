@@ -24,6 +24,8 @@ export function importQueries(db, owner, day) {
         AND c.observed_day = ?
       )
       ORDER BY o.supplier_id, o.product_id`).bind(owner, day, day, owner, day),
+    db.prepare(`SELECT supplier_id AS supplierId, code_column AS code, price_column AS amount,
+      stock_column AS stock FROM supplier_import_mappings WHERE owner = ?`).bind(owner),
   ];
 }
 
@@ -61,6 +63,16 @@ export async function importQuotes(request, db, owner) {
     throw new InputError('Importe entre 1 e ' + maxQuotesPerFile + ' cotações por arquivo.');
   }
   const supplierId = id(body.supplierId);
+  let mapping = null;
+  if (body.columns && typeof body.columns === 'object') {
+    const { code, amount, stock = '' } = body.columns;
+    const columnIndex = value => value === '' || (typeof value === 'string' && /^\d{1,2}$/.test(value) && Number(value) < 100);
+    if (!columnIndex(code) || !columnIndex(amount) || !columnIndex(stock) || code === '' || amount === '' ||
+      code === amount || (stock !== '' && (stock === code || stock === amount))) {
+      throw new InputError('Confira o mapeamento das colunas.');
+    }
+    mapping = { code, amount, stock };
+  }
   const day = body.day;
   if (!isDay(day) || day > today()) throw new InputError('Confira a data da cotação.');
   const fileName = str(body.fileName, 'o nome da planilha', 180, true);
@@ -109,6 +121,11 @@ export async function importQuotes(request, db, owner) {
     ...batchedValues(db, 'INSERT INTO prices (owner, request_id, product_id, supplier_id, amount, stock, observed_day, created_at) VALUES ', 8,
       rows.map(([, piece, amount, stock], index) => [owner, importId + '-' + index, piece, supplierId, amount, stock, day, now]),
       ' ON CONFLICT (owner, request_id) DO NOTHING'),
+    ...(mapping ? [db.prepare(`INSERT INTO supplier_import_mappings
+      (owner, supplier_id, code_column, price_column, stock_column, updated_at) VALUES (?, ?, ?, ?, ?, ?)
+      ON CONFLICT (owner, supplier_id) DO UPDATE SET code_column = excluded.code_column,
+      price_column = excluded.price_column, stock_column = excluded.stock_column, updated_at = excluded.updated_at`)
+      .bind(owner, supplierId, mapping.code, mapping.amount, mapping.stock, now)] : []),
   ]);
   return { id: importId, count: rows.length, day, replay: !record.meta.changes };
 }

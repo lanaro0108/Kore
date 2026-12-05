@@ -1,6 +1,12 @@
 # KORE · SupplyFlow
 
-Painel administrativo para fornecedores, catálogo, preços de compra e pedidos. O modo Demonstração usa um catálogo fictício de peças de moto, separado dos cadastros de Minha operação. Quem usou a primeira demonstração pode acessá-la no seletor de ambiente.
+Painel administrativo para fornecedores, catálogo, preços de compra e pedidos, com uma loja pública para peças de motocicleta. O modo Demonstração usa dados fictícios separados dos cadastros de Minha operação.
+
+## Loja pública — Fase 1
+
+No ambiente local, a loja abre em `/` e o painel em `/admin`. Cadastre produtos no painel, preencha descrição, marca, OEM e aplicações, informe estoque próprio e marque **Publicar na loja**. A demonstração mostra somente itens fictícios selecionados. Em produção, a loja lê produtos publicados no workspace live configurado; veja [implantação](docs/DEPLOYMENT.md) antes de publicar.
+
+A loja permite busca e filtros, páginas de produto, contato por WhatsApp e catálogo amigável a mecanismos de busca. Nesta fase o WhatsApp é um pedido de orçamento iniciado pelo visitante; não há carrinho, pagamento, checkout ou pedido confirmado. Cotações de fornecedor não são estoque próprio e aparecem como disponibilidade recente sujeita a confirmação.
 
 ## Executar localmente
 
@@ -11,7 +17,7 @@ npm ci
 npm run dev
 ```
 
-O endereço local padrão é http://127.0.0.1:4173. A prévia usa SQLite em `.local/` e uma identidade local. A versão hospedada usa Cloudflare D1 e a identidade injetada pelo Sites. O código da prévia fica fora do Worker publicado.
+O endereço local padrão é http://127.0.0.1:4173. A prévia usa SQLite e imagens em `.local/` com uma identidade local. A versão hospedada usa Cloudflare D1 e Cloudflare Access. O código da prévia fica fora do Worker publicado.
 
 ```sh
 npm run build
@@ -24,25 +30,7 @@ A página inicial abre o boletim diário com comparação por peça e fornecedor
 
 ## Publicar no Cloudflare Workers
 
-Por padrão, o deploy publica a **demonstração pública**. Ela abre no relatório de peças de moto, com dados fictícios, e permite testar importações, cadastros, vendas e rascunhos de NF-e. As alterações ficam na memória da aba e são descartadas ao recarregar ou fechar. Esse Worker usa somente arquivos estáticos e não tem vínculo com o D1.
-
-Configure `npm run build` como comando de build e `npx wrangler deploy --config dist/server/wrangler.json` como comando de deploy. Se o Worker no painel se chama `kore`, mantenha `KORE_WORKER_NAME=kore` nas variáveis de build. Aguarde o deploy da demonstração, depois remova a exigência de login do endereço público na aba **Access**. Confira em janela anônima que o relatório abre sem pedir e-mail.
-
-### Publicar a versão com login e D1
-
-Defina `KORE_PUBLIC_DEMO=0` na configuração de build e mantenha o Worker atrás do Cloudflare Access. Use a mesma variável ao gerar a configuração local para rodar as migrações abaixo.
-
-1. Crie ou selecione um banco D1 e configure `KORE_D1_DATABASE_ID` nas variáveis de **Builds** do Worker. Se os nomes diferirem dos padrões, configure também `KORE_D1_DATABASE_NAME` (padrão `supplyflow`) e `KORE_WORKER_NAME` (padrão `kore-supplyflow`).
-2. Defina `npm run build` como comando de build e `npx wrangler deploy --config dist/server/wrangler.json` como comando de deploy. O build também gera o redirecionamento para que `npx wrangler deploy` encontre o mesmo arquivo na raiz.
-3. Antes de abrir o painel aos usuários, aplique as migrações ao banco remoto. Em uma sessão autorizada a acessar o D1, rode `npm run build` com o mesmo ID de banco e então:
-
-   ```sh
-   npx wrangler d1 migrations apply DB --remote --config dist/server/wrangler.json
-   ```
-
-4. No Cloudflare, abra **Workers & Pages → seu Worker → Access**, proteja **All traffic** e selecione uma política para os usuários autorizados. O Worker recebe do Cloudflare Access a identidade autenticada e usa o ID do usuário para acessar seus registros. Se já usava a validação por JWT com `KORE_ACCESS_ISSUER` e `KORE_ACCESS_AUDIENCE`, mantenha as duas variáveis para continuar nesse modo.
-
-O Cloudflare Workers usa o banco configurado para esse deploy. Ele começa vazio em **Minha operação** e preenche o catálogo fictício ao abrir **Demonstração**.
+O build padrão é a demonstração pública, sem D1 comercial. Para publicar a versão com loja pública, painel protegido, D1 e hostnames separados, siga [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md). Configure `KORE_PUBLIC_DEMO=0`, aplique as migrações no D1 pretendido e proteja com Cloudflare Access apenas o hostname administrativo. Não conecte dados comerciais à implantação de demonstração.
 
 ## Importar cotações
 
