@@ -9,6 +9,9 @@ import { handleAdminOrdersApi, loadOrdersWorkspace } from './orders.mjs';
 import { handleAdminFinance, paymentConfig } from './payments.mjs';
 import { handleAdminShipment, logisticsConfig } from './logistics.mjs';
 import { notificationConfigured } from './notifications.mjs';
+import { protectWorkspacePersonalData } from './data-migration.mjs';
+import { protectSensitive, revealSensitive } from './data-protection.mjs';
+import { readJsonBody, verifySameOrigin } from './security.mjs';
 
 const supplierStatuses = new Set(['active', 'inactive']);
 const saleStatuses = new Set(['received', 'paid', 'ordered', 'shipped', 'delivered', 'cancelled']);
@@ -43,7 +46,7 @@ function query(db, sql, ...args) {
   return db.prepare(sql).bind(...args);
 }
 
-async function snapshot(db, owner, range) {
+async function snapshot(db, env, owner, range) {
   const results = await db.batch([
     query(db, `SELECT id, name, document, contact, email, phone, website, lead_days AS leadDays, status
       FROM suppliers WHERE owner = ? ORDER BY name COLLATE NOCASE`, owner),
@@ -97,6 +100,7 @@ async function snapshot(db, owner, range) {
   ]);
   const [suppliers, products, offers, changes, sales, invoices, imports, dayImports, supplierCodes, missingQuotes, importMappings, oems, fitments, images] =
     results.map(result => result.results);
+  for (const sale of sales) sale.customer = await revealSensitive(env, 'sale:' + owner + ':' + sale.id + ':customer', sale.customer);
   const codesByProduct = new Map();
   for (const item of oems) codesByProduct.set(item.productId, [...(codesByProduct.get(item.productId) || []), item.code]);
   const fitmentsByProduct = new Map();
@@ -263,16 +267,17 @@ async function extendedProductMutation(db, owner, form, requestId, edit, now) {
   }
 }
 
-async function newSale(db, owner, form, requestId, now) {
+async function newSale(db, env, owner, form, requestId, now) {
   const product = id(form.productId);
   const supplier = id(form.supplierId);
   const offer = await query(db, `SELECT 1 FROM offers WHERE owner = ? AND product_id = ? AND supplier_id = ?`,
     owner, product, supplier).first();
   if (!offer) throw new InputError('Cadastre um preço desse fornecedor para o produto.');
   const number = str(form.number, 'Número do pedido', 60) || 'KR-' + requestId.replaceAll('-', '').slice(0, 10).toUpperCase();
+  const customer = await protectSensitive(env, 'sale:' + owner + ':' + requestId + ':customer', str(form.customer, 'o nome do cliente', 120, true));
   await query(db, `INSERT INTO sales (owner, id, number, customer, product_id, supplier_id, quantity, unit_price,
     unit_cost, freight, fees, status, tracking, sold_day, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-    ON CONFLICT (owner, id) DO NOTHING`, owner, requestId, number, str(form.customer, 'o nome do cliente', 120, true),
+    ON CONFLICT (owner, id) DO NOTHING`, owner, requestId, number, customer,
     product, supplier, integer(form.quantity, 'quantidade', { min: 1, max: 10000 }),
     integer(form.unitPrice, 'preço unitário'), integer(form.unitCost, 'custo unitário'),
     integer(form.freight, 'frete'), integer(form.fees, 'taxas'),
@@ -280,7 +285,7 @@ async function newSale(db, owner, form, requestId, now) {
     pastDay(form.day, 'venda'), now).run();
 }
 
-async function mutate(db, ctx, body) {
+async function mutate(db, env, ctx, body) {
   if (!body || typeof body !== 'object' || !body.data || typeof body.data !== 'object') {
     throw new InputError('Dados do formulário inválidos.');
   }
@@ -306,7 +311,7 @@ async function mutate(db, ctx, body) {
       return recordAudit(db, ctx, 'price.record', 'offer', `${form.productId}:${form.supplierId}`, { amount: form.amount }, requestId);
     case 'sale.create':
       requirePermission(ctx, 'orders.write');
-      await newSale(db, owner, form, requestId, now);
+      await newSale(db, env, owner, form, requestId, now);
       return recordAudit(db, ctx, 'sale.create', 'sale', requestId, { productId: form.productId }, requestId);
     case 'sale.update': {
       requirePermission(ctx, 'orders.write');
@@ -332,6 +337,16 @@ export async function handleApi(request, env) {
     const ctx = await resolveAdminContext(request, env, db, mode);
     const owner = ctx.owner;
     if (mode === 'demo') await ensureDemo(db, owner);
+
+    if (url.pathname === '/api/privacy/protect-data') {
+      requirePermission(ctx, 'customers.read');
+      if (request.method !== 'POST') throw new InputError('Método indisponível.', 405);
+      verifySameOrigin(request);
+      const body = await readJsonBody(request, 2048);
+      const result = await protectWorkspacePersonalData(db, env, owner, body.limit);
+      await recordAudit(db, ctx, 'privacy.protect_data', 'workspace', owner, result);
+      return Response.json({ ok: true, ...result }, { headers: noStore });
+    }
 
     if (url.pathname === '/api/product-image') {
       if (request.method !== 'GET') requirePermission(ctx, 'products.write');
@@ -363,8 +378,8 @@ export async function handleApi(request, env) {
       if (url.pathname === '/api/history') return Response.json(await priceHistory(db, owner, url), { headers: noStore });
       const range = reportRange(url.searchParams);
       const [data, ordersData, legacy] = await Promise.all([
-        snapshot(db, owner, range),
-        loadOrdersWorkspace(db, owner),
+        snapshot(db, env, owner, range),
+        loadOrdersWorkspace(db, env, owner),
         query(db, 'SELECT 1 FROM workspaces WHERE owner = ?', JSON.stringify([identity, 'demo'])).first(),
       ]);
       return Response.json({
@@ -399,7 +414,7 @@ export async function handleApi(request, env) {
       if (raw.length > 24576) throw new InputError('O formulário excedeu o tamanho permitido.', 413);
       let body;
       try { body = JSON.parse(raw); } catch { throw new InputError('Dados do formulário inválidos.'); }
-      await mutate(db, ctx, body);
+      await mutate(db, env, ctx, body);
       return Response.json({ ok: true }, { headers: noStore });
     }
     throw new InputError('Método indisponível.', 405);

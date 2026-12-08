@@ -42,9 +42,10 @@ export function timingSafeEqual(a, b) {
 }
 
 export async function hashPassword(password, saltHex = randomToken(16)) {
-  if (typeof password !== 'string' || password.length < 8 || password.length > 128) {
+  if (typeof password !== 'string' || password.length < 8 || password.length > 128 || encoder.encode(password).byteLength > 512) {
     throw new InputError('A senha deve ter entre 8 e 128 caracteres.');
   }
+  const salt = randomToken(16);
   const keyMaterial = await crypto.subtle.importKey(
     'raw',
     encoder.encode(password),
@@ -53,16 +54,20 @@ export async function hashPassword(password, saltHex = randomToken(16)) {
     ['deriveBits'],
   );
   const bits = await crypto.subtle.deriveBits(
-    { name: 'PBKDF2', salt: encoder.encode(saltHex), iterations: 100000, hash: 'SHA-256' },
+    { name: 'PBKDF2', salt: encoder.encode(salt), iterations: 600000, hash: 'SHA-256' },
     keyMaterial,
     256,
   );
   const hash = Array.from(new Uint8Array(bits), b => b.toString(16).padStart(2, '0')).join('');
-  return { hash, salt: saltHex };
+  return { hash, salt: `pbkdf2-sha256$2$600000$${salt}` };
 }
 
-export async function verifyPassword(password, expectedHash, saltHex) {
-  if (typeof password !== 'string' || !expectedHash || !saltHex) return false;
+export async function verifyPassword(password, expectedHash, saltValue) {
+  if (typeof password !== 'string' || password.length < 1 || password.length > 128 || encoder.encode(password).byteLength > 512 || !expectedHash || !saltValue) return false;
+  const versioned = /^pbkdf2-sha256\$(\d+)\$(\d+)\$([a-f0-9]{32})$/.exec(saltValue);
+  const iterations = versioned ? Number(versioned[2]) : 100000;
+  const salt = versioned ? versioned[3] : saltValue;
+  if (!Number.isInteger(iterations) || iterations < 100000 || iterations > 1000000 || !/^[a-f0-9]{32}$/i.test(salt)) return false;
   const keyMaterial = await crypto.subtle.importKey(
     'raw',
     encoder.encode(password),
@@ -71,12 +76,16 @@ export async function verifyPassword(password, expectedHash, saltHex) {
     ['deriveBits'],
   );
   const bits = await crypto.subtle.deriveBits(
-    { name: 'PBKDF2', salt: encoder.encode(saltHex), iterations: 100000, hash: 'SHA-256' },
+    { name: 'PBKDF2', salt: encoder.encode(salt), iterations, hash: 'SHA-256' },
     keyMaterial,
     256,
   );
   const hash = Array.from(new Uint8Array(bits), b => b.toString(16).padStart(2, '0')).join('');
   return timingSafeEqual(hash, expectedHash);
+}
+
+export function passwordNeedsUpgrade(saltValue) {
+  return !/^pbkdf2-sha256\$2\$600000\$[a-f0-9]{32}$/i.test(String(saltValue || ''));
 }
 
 export function parseCookies(request) {

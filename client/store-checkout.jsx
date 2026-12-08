@@ -120,6 +120,7 @@ export function CheckoutPage({ cart, auth, onAuthChange, onCartRefresh }) {
   const [quote, setQuote] = useState(null);
   const [shippingOptionId, setShippingOptionId] = useState('');
   const [paymentMethod, setPaymentMethod] = useState('pix');
+  const [paymentConfig, setPaymentConfig] = useState({ configured: false, supportedMethods: [] });
   const [notes, setNotes] = useState('');
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
@@ -142,6 +143,19 @@ export function CheckoutPage({ cart, auth, onAuthChange, onCartRefresh }) {
       }
     }).catch(() => {});
   }, [auth?.customer]);
+
+  useEffect(() => {
+    let active = true;
+    apiFetch('/api/store/payment-methods').then(r => r.json()).then(config => {
+      if (!active) return;
+      const supportedMethods = Array.isArray(config.supportedMethods) ? config.supportedMethods : [];
+      setPaymentConfig({ configured: Boolean(config.configured), supportedMethods });
+      setPaymentMethod(current => supportedMethods.includes(current) ? current : (supportedMethods[0] || 'pix'));
+    }).catch(() => {
+      if (active) setPaymentConfig({ configured: false, supportedMethods: [] });
+    });
+    return () => { active = false; };
+  }, []);
 
   const activeZipcode = useNewAddress
     ? newAddress.zipcode
@@ -185,6 +199,10 @@ export function CheckoutPage({ cart, auth, onAuthChange, onCartRefresh }) {
   async function submitCheckout(e) {
     e.preventDefault();
     if (busy) return;
+    if (!cart.requiresSupplierConfirmation && (!paymentConfig.configured || !paymentConfig.supportedMethods.includes(paymentMethod))) {
+      setError('O pagamento não está disponível neste ambiente. Tente novamente mais tarde.');
+      return;
+    }
     setError(''); setBusy(true);
     try {
       const payload = {
@@ -279,11 +297,15 @@ export function CheckoutPage({ cart, auth, onAuthChange, onCartRefresh }) {
               Como este pedido inclui peça(s) de fornecedor sem confirmação imediata, nenhuma cobrança será gerada agora. Nossa equipe confirmará o estoque e liberará o pagamento.
             </p>
           ) : (
-            <div style={{ marginTop: 10, display: 'grid', gap: 8 }}>
-              <label className="sheet-complete"><input type="radio" name="pay" checked={paymentMethod === 'pix'} onChange={() => setPaymentMethod('pix')}/><span><strong>Pix</strong><small>QR Code e Copia e Cola gerado na hora.</small></span></label>
-              <label className="sheet-complete"><input type="radio" name="pay" checked={paymentMethod === 'credit_card'} onChange={() => setPaymentMethod('credit_card')}/><span><strong>Cartão de crédito</strong><small>Checkout seguro do provedor de pagamentos.</small></span></label>
-              <label className="sheet-complete"><input type="radio" name="pay" checked={paymentMethod === 'debit_card'} onChange={() => setPaymentMethod('debit_card')}/><span><strong>Cartão de débito</strong><small>Quando suportado pelo provedor configurado.</small></span></label>
-            </div>
+            paymentConfig.configured && paymentConfig.supportedMethods.length ? (
+              <div style={{ marginTop: 10, display: 'grid', gap: 8 }}>
+                {paymentConfig.supportedMethods.map(method => <label key={method} className="sheet-complete">
+                  <input type="radio" name="pay" checked={paymentMethod === method} onChange={() => setPaymentMethod(method)}/>
+                  <span><strong>{method === 'pix' ? 'Pix' : method === 'credit_card' ? 'Cartão de crédito' : 'Cartão de débito'}</strong>
+                    <small>{method === 'pix' ? 'QR Code e Copia e Cola gerado na hora.' : 'Checkout seguro do provedor de pagamentos.'}</small></span>
+                </label>)}
+              </div>
+            ) : <p className="store-demo-note" style={{ marginTop: 10 }}>Nenhuma forma de pagamento está habilitada neste ambiente.</p>
           )}
           <label className="form-field" style={{ marginTop: 12 }}><span>Observações do pedido (opcional)</span>
             <textarea rows="2" maxLength={500} value={notes} onChange={e => setNotes(e.target.value)} placeholder="Informe detalhes sobre a moto ou entrega se necessário."/>
@@ -301,7 +323,7 @@ export function CheckoutPage({ cart, auth, onAuthChange, onCartRefresh }) {
           <div><span>Frete</span><strong>{chosenShipping ? (chosenShipping.freightCents > 0 ? money(chosenShipping.freightCents) : 'A confirmar') : '—'}</strong></div>
           <div><span>Total</span><strong>{money(total)}</strong></div>
         </div>
-        <button type="submit" className="store-button" style={{ width: '100%', marginTop: 16 }} disabled={busy || !chosenShipping}>
+        <button type="submit" className="store-button" style={{ width: '100%', marginTop: 16 }} disabled={busy || !chosenShipping || (!cart.requiresSupplierConfirmation && (!paymentConfig.configured || !paymentConfig.supportedMethods.includes(paymentMethod)))}>
           <Lock size={16}/>{busy ? 'Processando…' : cart.requiresSupplierConfirmation ? 'Solicitar confirmação do pedido' : 'Confirmar pedido e pagar'}
         </button>
       </aside>

@@ -1,8 +1,9 @@
 import { createServer } from 'node:http';
 import { Readable } from 'node:stream';
-import { createReadStream, existsSync, mkdirSync, unlinkSync, writeFileSync } from 'node:fs';
+import { createReadStream, existsSync, mkdirSync, readFileSync, unlinkSync, writeFileSync } from 'node:fs';
 import { dirname, resolve, sep } from 'node:path';
 import { parseArgs } from 'node:util';
+import { randomBytes } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { buildSite } from './build.mjs';
 import { localDatabase } from './local-db.mjs';
@@ -18,6 +19,16 @@ await buildSite();
 const worker = (await import('../dist/server/index.js')).default;
 const stateDir = values['state-dir'] ? resolve(values['state-dir']) : fileURLToPath(new URL('../.local/', import.meta.url));
 mkdirSync(stateDir, { recursive: true });
+const localKeyId = process.env.KORE_DATA_ACTIVE_KEY_ID || 'local-v1';
+const keyringPath = resolve(stateDir, 'data-protection-key.json');
+let localKeyring = process.env.KORE_DATA_KEYS;
+if (!localKeyring) {
+  if (existsSync(keyringPath)) localKeyring = JSON.parse(readFileSync(keyringPath, 'utf8')).keys;
+  else {
+    localKeyring = JSON.stringify({ [localKeyId]: randomBytes(32).toString('base64') });
+    writeFileSync(keyringPath, JSON.stringify({ keys: localKeyring }), { mode: 0o600 });
+  }
+}
 const database = localDatabase(resolve(stateDir, 'supplyflow.sqlite'));
 const imageDirectory = resolve(stateDir, 'product-images');
 const imageRoot = resolve(imageDirectory) + sep;
@@ -65,6 +76,8 @@ createServer(async (incoming, outgoing) => {
       KORE_WHATSAPP_PHONE: process.env.KORE_WHATSAPP_PHONE || '',
       KORE_PAYMENT_PROVIDER: process.env.KORE_PAYMENT_PROVIDER || 'sandbox',
       KORE_ENV: process.env.KORE_ENV || 'development',
+      KORE_DATA_ACTIVE_KEY_ID: localKeyId,
+      KORE_DATA_KEYS: localKeyring,
       MELHOR_ENVIO_TOKEN: process.env.MELHOR_ENVIO_TOKEN || '',
       MELHOR_ENVIO_ENV: process.env.MELHOR_ENVIO_ENV || 'sandbox',
       KORE_ORIGIN_CEP: process.env.KORE_ORIGIN_CEP || '',

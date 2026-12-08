@@ -1,5 +1,6 @@
 import { id, InputError, str } from './input.mjs';
 import { sendNotification } from './notifications.mjs';
+import { protectSensitiveJson, revealSensitive, revealSensitiveJson } from './data-protection.mjs';
 
 const hosts = {
   homologacao: 'https://homologacao.focusnfe.com.br',
@@ -18,6 +19,10 @@ const sellerPaid = new Set(['paid', 'ordered', 'shipped', 'delivered']);
 const orderPaid = new Set(['paid', 'partially_refunded']);
 const states = new Set('AC AL AP AM BA CE DF ES GO MA MT MS MG PA PB PR PE PI RJ RN RS RO RR SC SP SE TO'.split(' '));
 const privateHeaders = { 'Cache-Control': 'private, no-store' };
+
+function safeFiscalMessage(value) {
+  return value ? 'O emissor retornou uma mensagem. Consulte o painel fiscal do provedor para ver os detalhes.' : '';
+}
 
 export const draftFields = {
   name: ['Nome do destinatário', 60],
@@ -72,9 +77,11 @@ export function invoiceSummaries(db, owner) {
     FROM invoices WHERE owner = ? ORDER BY updated_at DESC`).bind(owner);
 }
 
-function load(db, owner, saleId, environment) {
-  return db.prepare(`SELECT * FROM invoices WHERE owner = ? AND sale_id = ? AND environment = ?`)
+async function load(db, env, owner, saleId, environment) {
+  const row = await db.prepare(`SELECT * FROM invoices WHERE owner = ? AND sale_id = ? AND environment = ?`)
     .bind(owner, saleId, environment).first();
+  if (row) row.draft = await revealSensitive(env, 'invoice:' + owner + ':' + saleId + ':' + environment + ':draft', row.draft);
+  return row;
 }
 
 function details(row) {
@@ -286,7 +293,7 @@ async function applyProvider(db, row, response, sending) {
     .bind(status, authorized ? text(parsed.numero, 20) || row.number : row.number, authorized ? text(parsed.chave_nfe, 64) || row.access_key : row.access_key,
       authorized ? documentPath(parsed.caminho_xml_nota_fiscal) || row.xml_path : row.xml_path,
       authorized ? documentPath(parsed.caminho_danfe) || row.danfe_path : row.danfe_path,
-      message?.slice(0, 800) || null, status === row.status && response.status === 404 ? row.updated_at : new Date().toISOString(),
+      safeFiscalMessage(message) || null, status === row.status && response.status === 404 ? row.updated_at : new Date().toISOString(),
       row.owner, row.sale_id, row.environment, row.revision).run();
 }
 
@@ -346,7 +353,7 @@ export async function handleInvoice(request, env, owner, mode) {
     FROM sales s JOIN products p ON p.owner = s.owner AND p.id = s.product_id
     WHERE s.owner = ? AND s.id = ?`).bind(owner, saleId).first();
   if (!sale) throw new InputError('Venda não encontrada.', 404);
-  const row = await load(db, owner, saleId, environment);
+  const row = await load(db, env, owner, saleId, environment);
   const creds = config(env, environment);
   const configured = mode === 'live' && creds.ready && (!row?.issuer || row.issuer === creds.issuer);
   const output = current => Response.json({ invoice: details(current), environment, configured,
@@ -376,13 +383,13 @@ export async function handleInvoice(request, env, owner, mode) {
     if (row) {
       const updated = await db.prepare(`UPDATE invoices SET draft = ?, updated_at = ?, revision = revision + 1
         WHERE owner = ? AND sale_id = ? AND environment = ? AND revision = ? AND status IN ('draft', 'rejected')`)
-        .bind(JSON.stringify(form), now, owner, saleId, environment, body.revision).run();
+        .bind(await protectSensitiveJson(env, 'invoice:' + owner + ':' + saleId + ':' + environment + ':draft', form), now, owner, saleId, environment, body.revision).run();
       if (!updated.meta.changes) throw new InputError('A nota mudou. Reabra o rascunho e revise os dados.', 409);
     } else {
       const reference = 'kore' + crypto.randomUUID().replaceAll('-', '');
       const created = await db.prepare(`INSERT INTO invoices (owner, sale_id, environment, reference, status, draft, updated_at)
         VALUES (?, ?, ?, ?, 'draft', ?, ?) ON CONFLICT (owner, sale_id, environment) DO NOTHING`)
-        .bind(owner, saleId, environment, reference, JSON.stringify(form), now).run();
+        .bind(owner, saleId, environment, reference, await protectSensitiveJson(env, 'invoice:' + owner + ':' + saleId + ':' + environment + ':draft', form), now).run();
       if (!created.meta.changes) throw new InputError('Já existe um rascunho para esta venda.', 409);
     }
   } else if (body?.action === 'send' && row) {
@@ -401,7 +408,7 @@ export async function handleInvoice(request, env, owner, mode) {
   } else {
     throw new InputError('Ação fiscal indisponível.', 409);
   }
-  return output(await load(db, owner, saleId, environment));
+  return output(await load(db, env, owner, saleId, environment));
 }
 
 
@@ -410,7 +417,7 @@ async function recordFiscalEvent(db, { owner, orderId = null, saleId = null, env
     await db.prepare(
       `INSERT INTO fiscal_events (id, owner, order_id, sale_id, environment, event_type, status, message, payload_json, created_at)
        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-    ).bind('fev-' + crypto.randomUUID(), owner, orderId, saleId, environment, eventType, status, String(message || '').slice(0, 500), JSON.stringify(payload).slice(0, 4000), new Date().toISOString()).run();
+    ).bind('fev-' + crypto.randomUUID(), owner, orderId, saleId, environment, eventType, status, safeFiscalMessage(message).slice(0, 500), '{}', new Date().toISOString()).run();
   } catch (err) {
     console.error('Fiscal event log error', err.name);
   }
@@ -457,7 +464,7 @@ async function applyOrderProvider(db, env, row, order, response, sending, mode) 
       `UPDATE order_invoices SET status = ?, number = ?, access_key = ?, xml_path = ?, danfe_path = ?,
         message = ?, revision = revision + 1, updated_at = ?
        WHERE owner = ? AND order_id = ? AND environment = ? AND revision = ?`,
-    ).bind(status, nextNumber, nextKey, nextXml, nextDanfe, message?.slice(0, 800) || null,
+    ).bind(status, nextNumber, nextKey, nextXml, nextDanfe, safeFiscalMessage(message) || null,
       status === row.status && response.status === 404 ? row.updated_at : now,
       row.owner, row.order_id, row.environment, row.revision),
     db.prepare(`UPDATE orders SET fiscal_status = ?, updated_at = ? WHERE owner = ? AND id = ?`)
@@ -506,6 +513,11 @@ export async function handleOrderInvoice(request, env, owner, mode) {
   ).bind(owner, orderId).first();
   if (!order) throw new InputError('Pedido não encontrado.', 404);
 
+  order.customerName = await revealSensitive(env, 'order:' + owner + ':' + orderId + ':customer_name', order.customerName);
+  order.customerCpf = await revealSensitive(env, 'order:' + owner + ':' + orderId + ':customer_cpf', order.customerCpf);
+  order.shippingAddress = await revealSensitiveJson(env, 'order:' + owner + ':' + orderId + ':shipping_address_json', order.shippingAddressJson);
+  order.customer_name = order.customerName;
+
   const itemsRes = await db.prepare(
     `SELECT oi.product_id AS productId, oi.sku, oi.product_name AS productName, oi.quantity, oi.unit_price AS unitPrice, oi.discount,
             p.ncm, p.cfop_default AS cfop, p.origin_code AS origin
@@ -515,9 +527,13 @@ export async function handleOrderInvoice(request, env, owner, mode) {
   const orderItems = itemsRes.results;
   if (!orderItems.length) throw new InputError('O pedido não possui itens para faturamento.', 409);
 
-  const loadOrderInvoice = () => db.prepare(
-    `SELECT * FROM order_invoices WHERE owner = ? AND order_id = ? AND environment = ?`,
-  ).bind(owner, orderId, environment).first();
+  const loadOrderInvoice = async () => {
+    const row = await db.prepare(
+      `SELECT * FROM order_invoices WHERE owner = ? AND order_id = ? AND environment = ?`,
+    ).bind(owner, orderId, environment).first();
+    if (row) row.draft = await revealSensitive(env, 'order-invoice:' + owner + ':' + orderId + ':' + environment + ':draft', row.draft);
+    return row;
+  };
 
   const row = await loadOrderInvoice();
   const creds = config(env, environment);
@@ -535,7 +551,7 @@ export async function handleOrderInvoice(request, env, owner, mode) {
       customerName: order.customerName,
       customerEmail: order.customerEmail,
       customerCpf: order.customerCpf,
-      shippingAddress: (() => { try { return JSON.parse(order.shippingAddressJson || '{}'); } catch { return {}; } })(),
+      shippingAddress: order.shippingAddress,
       freight: order.freight,
       total: order.total,
       items: orderItems,
@@ -569,14 +585,14 @@ export async function handleOrderInvoice(request, env, owner, mode) {
       const updated = await db.prepare(
         `UPDATE order_invoices SET draft = ?, updated_at = ?, revision = revision + 1
          WHERE owner = ? AND order_id = ? AND environment = ? AND revision = ? AND status IN ('draft', 'rejected')`,
-      ).bind(JSON.stringify(form), now, owner, orderId, environment, body.revision).run();
+      ).bind(await protectSensitiveJson(env, 'order-invoice:' + owner + ':' + orderId + ':' + environment + ':draft', form), now, owner, orderId, environment, body.revision).run();
       if (!updated.meta.changes) throw new InputError('A nota mudou. Reabra o rascunho e revise os dados.', 409);
     } else {
       const reference = 'kore' + crypto.randomUUID().replaceAll('-', '');
       const created = await db.prepare(
         `INSERT INTO order_invoices (owner, order_id, environment, reference, status, draft, created_at, updated_at)
          VALUES (?, ?, ?, ?, 'draft', ?, ?, ?) ON CONFLICT (owner, order_id, environment) DO NOTHING`,
-      ).bind(owner, orderId, environment, reference, JSON.stringify(form), now, now).run();
+      ).bind(owner, orderId, environment, reference, await protectSensitiveJson(env, 'order-invoice:' + owner + ':' + orderId + ':' + environment + ':draft', form), now, now).run();
       if (!created.meta.changes) throw new InputError('Já existe um rascunho para este pedido.', 409);
       await db.prepare(`UPDATE orders SET fiscal_status = 'draft', updated_at = ? WHERE owner = ? AND id = ?`).bind(now, owner, orderId).run();
     }

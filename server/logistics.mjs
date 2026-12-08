@@ -2,6 +2,7 @@ import { id, InputError, str } from './input.mjs';
 import { normalizeCep, readJsonBody, verifySameOrigin } from './security.mjs';
 import { recordAudit } from './workspace.mjs';
 import { sendNotification } from './notifications.mjs';
+import { revealSensitive } from './data-protection.mjs';
 
 const SHIPMENT_METHODS = new Set(['carrier', 'manual', 'pickup']);
 const SHIPMENT_STATUSES = new Set(['pending', 'label_created', 'posted', 'in_transit', 'delivered', 'returned', 'cancelled']);
@@ -39,16 +40,22 @@ export async function quoteShipping(env, { zipcode, items, hasSupplierItems = fa
   const destCep = normalizeCep(zipcode);
   const cfg = logisticsConfig(env);
   const options = [];
+  const packageDataComplete = items.length > 0 && items.every(item =>
+    Number.isFinite(Number(item.weightGrams)) && Number(item.weightGrams) > 0 &&
+    Number.isFinite(Number(item.widthCm)) && Number(item.widthCm) > 0 &&
+    Number.isFinite(Number(item.heightCm)) && Number(item.heightCm) > 0 &&
+    Number.isFinite(Number(item.lengthCm)) && Number(item.lengthCm) > 0 &&
+    Number.isSafeInteger(Number(item.unitPrice)) && Number(item.unitPrice) > 0);
 
-  if (cfg.carrierConfigured && !isDemo && env?.KORE_ENV !== 'test') {
+  if (cfg.carrierConfigured && packageDataComplete && !isDemo && env?.KORE_ENV !== 'test') {
     try {
       const productsPayload = items.map((item, idx) => ({
         id: item.sku || `item-${idx}`,
-        width: Math.max(11, item.widthCm || 15),
-        height: Math.max(2, item.heightCm || 10),
-        length: Math.max(16, item.lengthCm || 20),
-        weight: Math.max(0.1, ((item.weightGrams || 500) / 1000)),
-        insurance_value: Number(((item.salePrice || 1000) / 100).toFixed(2)),
+        width: Number(item.widthCm),
+        height: Number(item.heightCm),
+        length: Number(item.lengthCm),
+        weight: Number(item.weightGrams) / 1000,
+        insurance_value: Number((item.unitPrice / 100).toFixed(2)),
         quantity: item.quantity || 1,
       }));
       const res = await fetch(cfg.baseUrl + '/api/v2/me/shipment/calculate', {
@@ -80,9 +87,9 @@ export async function quoteShipping(env, { zipcode, items, hasSupplierItems = fa
               carrier: svc.company?.name || 'Transportadora',
               service: svc.name || 'Padrão',
               freightCents: cents,
-              estimatedDays: days != null && hasSupplierItems ? days + 3 : days,
-              requiresQuoteConfirmation: hasSupplierItems,
-              note: hasSupplierItems ? 'Prazo inclui estimativa de expedição do fornecedor.' : '',
+              estimatedDays: hasSupplierItems ? null : days,
+              requiresQuoteConfirmation: false,
+              note: hasSupplierItems ? 'O prazo do fornecedor não está incluído nesta cotação.' : '',
             });
           }
         }
@@ -100,7 +107,7 @@ export async function quoteShipping(env, { zipcode, items, hasSupplierItems = fa
         carrier: 'Entrega padrão KORE',
         service: 'Frete fixo comercial',
         freightCents: cfg.flatFreightCents,
-        estimatedDays: hasSupplierItems ? 7 : 4,
+        estimatedDays: null,
         requiresQuoteConfirmation: hasSupplierItems,
         note: 'Valor fixo definido pela operação.',
       });
@@ -125,7 +132,7 @@ export async function quoteShipping(env, { zipcode, items, hasSupplierItems = fa
       carrier: 'KORE Motopeças',
       service: 'Retirada no balcão',
       freightCents: 0,
-      estimatedDays: hasSupplierItems ? 3 : 1,
+      estimatedDays: null,
       requiresQuoteConfirmation: hasSupplierItems,
       note: hasSupplierItems ? 'Aguarde confirmação da chegada da peça de fornecedor antes de retirar.' : 'Disponível após confirmação do pedido.',
     });
@@ -265,22 +272,24 @@ export async function handleAdminShipment(request, db, env, ctx) {
     await recordAudit(db, ctx, 'shipment.update', 'shipment', shipmentId, { from: shipment.status, to: nextStatus, trackingCode });
 
     if (shipment.customerEmail && ['posted', 'in_transit'].includes(nextStatus) && nextStatus !== shipment.status) {
+      const customerName = await revealSensitive(env, 'order:' + ctx.owner + ':' + shipment.order_id + ':customer_name', shipment.customerName);
       await sendNotification(db, env, {
         owner: ctx.owner,
         template: 'order_shipped',
         recipient: shipment.customerEmail,
-        data: { name: shipment.customerName, orderNumber: shipment.orderNumber, carrier, trackingCode },
+        data: { name: customerName, orderNumber: shipment.orderNumber, carrier, trackingCode },
         referenceType: 'order',
         referenceId: shipment.order_id,
         idempotencyKey: `shipped:${shipmentId}:${nextStatus}`,
         isDemo: ctx.isDemo,
       });
     } else if (shipment.customerEmail && nextStatus === 'delivered' && nextStatus !== shipment.status) {
+      const customerName = await revealSensitive(env, 'order:' + ctx.owner + ':' + shipment.order_id + ':customer_name', shipment.customerName);
       await sendNotification(db, env, {
         owner: ctx.owner,
         template: 'order_delivered',
         recipient: shipment.customerEmail,
-        data: { name: shipment.customerName, orderNumber: shipment.orderNumber },
+        data: { name: customerName, orderNumber: shipment.orderNumber },
         referenceType: 'order',
         referenceId: shipment.order_id,
         idempotencyKey: `delivered:${shipmentId}`,

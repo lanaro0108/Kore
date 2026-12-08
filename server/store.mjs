@@ -249,7 +249,7 @@ export async function handleStoreApi(request, env, { demo = false } = {}) {
   try {
     const invMatch = url.pathname.match(/^\/api\/store\/account\/invoices\/([^/]+)$/);
     if (invMatch && request.method === 'GET') {
-      const session = await getCustomerSession(request, db, owner);
+      const session = await getCustomerSession(request, db, env, owner);
       if (!session) throw new InputError('Entre na sua conta para baixar documentos fiscais.', 401);
       const file = url.searchParams.get('file') || 'danfe';
       return await downloadOrderInvoiceForCustomer(db, env, owner, decodeURIComponent(invMatch[1]), session.customerId, file);
@@ -257,6 +257,7 @@ export async function handleStoreApi(request, env, { demo = false } = {}) {
     if (
       url.pathname.startsWith('/api/store/auth/') ||
       url.pathname === '/api/store/cart' ||
+      url.pathname === '/api/store/payment-methods' ||
       url.pathname.startsWith('/api/store/shipping/') ||
       url.pathname === '/api/store/checkout' ||
       url.pathname.startsWith('/api/store/account/')

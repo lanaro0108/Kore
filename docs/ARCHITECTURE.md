@@ -1,40 +1,38 @@
 # Arquitetura
 
-KORE continua um monólito modular: React 19, JavaScript ES Modules, esbuild, Cloudflare Workers e D1. O desenvolvimento usa SQLite local por `node:sqlite`; a API de demonstração isolada usa `sql.js` no navegador.
+## Componentes
 
-## Superfícies
+- `client/`: interface React 19 para painel, loja, conta, checkout e páginas fiscais.
+- `server/worker.mjs`: roteamento dos Workers, loja pública, APIs administrativas e rotina `scheduled`.
+- `server/cloudflare.mjs`: valida o JWT do Cloudflare Access para o painel; remove headers internos recebidos no hostname da loja.
+- `server/customers.mjs`, `orders.mjs`, `stock.mjs` e `payments.mjs`: contas, carrinho, checkout, pedidos, reservas, pagamentos, webhooks e conciliação.
+- `server/invoices.mjs`, `logistics.mjs` e `notifications.mjs`: Focus NFe, frete/rastreamento e comunicações transacionais.
+- `server/data-protection.mjs` e `data-migration.mjs`: envelopes AES-GCM autenticados e migração por lotes de campos pessoais.
+- `drizzle/`: migrações SQL compartilhadas entre D1 e SQLite local (`sql.js`).
+- `scripts/build.mjs`: empacota os Workers e gera `dist/server/wrangler.json`; build comercial e demonstração são separados.
 
-| Superfície | Host sugerido | Acesso | Responsabilidade |
-|---|---|---|---|
-| KORE Store | `www.seudominio.com` | Público | Catálogo, filtros, produto, disponibilidade e solicitação de orçamento via WhatsApp. |
-| KORE Admin | `admin.seudominio.com` | Cloudflare Access | Fornecedores, produtos, cotações, estoque próprio, vendas e NF-e existente. |
+## Dados e isolamento
 
-`KORE_STORE_HOST` e `KORE_ADMIN_HOST` comparam o hostname exato. O host público é encaminhado sem identidade e não recebe rotas ou shell administrativos. O host admin é validado pelo adaptador Cloudflare; o adaptador substitui o header interno de identidade depois de validar a identidade do runtime ou o JWT Access. Com os hosts configurados, nomes diferentes são negados. Configure Access no hostname administrativo e não no hostname público.
+O banco D1 mantém registros operacionais e usa `owner` nas consultas e constraints para separar workspaces. `KORE_STORE_OWNER` seleciona a operação publicada pela loja; não consolida workspaces existentes. O bucket R2 privado armazena imagens; no desenvolvimento, os arquivos ficam em `.local/`.
 
-Se nenhum hostname for configurado, o adaptador mantém o modo legado, que exige Access para todo o Worker. Isso evita publicar por engano rotas privadas como públicas, mas a loja não ficará acessível publicamente até configurar os dois hosts.
+Pedidos guardam snapshots de preço, custo e itens. Estoque próprio, reservas e disponibilidade informada por fornecedor têm campos e regras distintos. Operações do painel passam por RBAC no backend e registram auditoria. Os consumidores usam sessão própria em cookie HttpOnly e as rotas filtram recursos por proprietário.
 
-## Rotas relevantes
+## Proteção de dados
 
-- Store: `GET /`, `/produto/:slug`, `/politica-de-privacidade`, `/robots.txt`, `/sitemap.xml`.
-- API pública somente leitura: `GET /api/store/catalog`, `/api/store/motorcycles`, `/api/store/products/:slug`, `/api/store/images/:key`.
-- Admin: `/admin`; APIs já existentes `/api/workspace`, `/api/history`, `/api/imports`, `/api/invoices`; imagem `/api/product-image`.
+AES-GCM v1 protege nome, CPF e telefone do consumidor, endereços salvos, snapshots identificadores de pedidos, nome de cliente de vendas e rascunhos fiscais. A chave fica em `KORE_DATA_KEYS`, fora do D1; `KORE_DATA_ACTIVE_KEY_ID` seleciona a chave ativa. A aplicação falha de forma segura em produção se não puder abrir dados legados ou autenticar um envelope.
 
-A loja usa filtros SQL parametrizados, paginação de 24 registros e dados exclusivamente de produtos ativos e publicados. A resposta pública não contém owner, fornecedor, custo de compra ou número do estoque do fornecedor. A disponibilidade de fornecedor exige dado do dia; é identificada como informada e pede confirmação. O estoque próprio aparece como “Em estoque”, sem expor a quantidade.
+O e-mail de autenticação e o e-mail usado para entrega/notificações continuam em claro em `customers.email` e `orders.customer_email`, pois são usados para login, comunicação e consultas. Destinatários persistidos em `notifications` são mascarados; prévias e mensagens de erro não guardam o conteúdo enviado. Consulte [PRIVACY.md](PRIVACY.md) para o escopo completo e suas limitações.
 
-## Owner comercial
+## Execução agendada
 
-Os dados live existentes continuam associados ao owner calculado pela identidade Cloudflare. A resposta privada `/api/workspace` inclui `storeOwner` para configurar `KORE_STORE_OWNER` no Worker. Isso aponta a loja para um workspace live existente e não migra registros. Administradores Access diferentes continuam com owners diferentes; para uma empresa com mais de um administrador, planeje e valide uma migração para uma identidade comercial compartilhada antes de permitir escrita por várias contas.
+O Worker comercial agenda `*/15 * * * *` por padrão. Ele expira reservas vencidas, consulta pagamentos pendentes/processing ao provedor, limpa sessões e tokens expirados em lotes limitados. O worker de demonstração não recebe Cron nem binding D1 comercial. A ativação real deve ser conferida no painel Cloudflare.
 
-## Imagens e cache
+## Desenvolvimento e implantação
 
-O Worker valida assinatura de JPEG, PNG ou WebP, tipo declarado e limite de 3 MB. A chave é gerada pelo servidor e a extensão vem dos bytes detectados. A interface tenta reduzir a imagem para WebP e 1800 px. O binding R2 permanece privado: a rota pública só serve a chave referenciada por um produto ativo e publicado. Desenvolvimento usa arquivos em `.local/product-images/`.
+`npm run dev` compila o Worker, inicia o SQLite local e injeta identidade somente para a prévia local. Não reproduz Cloudflare Access ou conectividade de serviços. O deploy comercial requer D1, R2 opcional, dois hostnames, política Access, secrets e configurações comerciais conforme [DEPLOYMENT.md](DEPLOYMENT.md).
 
-APIs de catálogo usam cache público de 30 segundos; imagens usam chave imutável. Painel, APIs administrativas e respostas de Access são `no-store`. O cache público não contém dados pessoais ou administrativos.
+## Limites conhecidos
 
-## Segurança e limites
-
-Não há CORS aberto. A CSP permite scripts, fontes, estilos e imagens do próprio Worker. Host administrativo recebe `noindex`; `robots.txt` não substitui Access. O backend atual ainda não tem RBAC, rate limit de domínio, trilha geral de auditoria ou autenticação de consumidor.
-
-Workers têm limite de memória de 128 MB; D1 tem limite de 10 GB no plano pago e consultas devem usar índices e resultados limitados. O catálogo usa páginas pequenas. O painel legado ainda carrega algumas coleções completas. Consulte [limites de Workers](https://developers.cloudflare.com/workers/platform/limits/) e [limites de D1](https://developers.cloudflare.com/d1/platform/limits/) antes de aumentar importações ou relatórios.
-
-A galeria preserva a capa no cadastro de produto e relaciona fotos adicionais ao mesmo owner. A loja usa o mesmo conjunto de estilos do painel para tipografia, cabeçalho, controles e cores. O banner é ilustrativo. As imagens dos produtos exibidos vêm do catálogo cadastrado.
+- E-mail é enviado de forma síncrona. A linha de notificação é criada e reivindicada antes da chamada para impedir processamento concorrente, com até três tentativas quando o evento é invocado de novo após o backoff. Não há entrega garantida exatamente uma vez nem fila autônoma que preserve conteúdo/token.
+- Conectividade e comportamento de contas reais do Mercado Pago, Asaas, Focus NFe, Melhor Envio, Resend e MailChannels ainda dependem de homologação externa.
+- Migrações D1 remotas, regras Access, MFA, backups e recuperação de chaves não foram executados nesta entrega.

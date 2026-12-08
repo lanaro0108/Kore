@@ -3,6 +3,7 @@ import { hmacSha256Hex, readJsonBody, timingSafeEqual, verifySameOrigin } from '
 import { commitOrderReservations, releaseOrderReservations } from './stock.mjs';
 import { sendNotification } from './notifications.mjs';
 import { recordAudit } from './workspace.mjs';
+import { revealSensitive } from './data-protection.mjs';
 
 export const ORDER_TRANSITIONS = {
   pending_payment: new Set(['confirmed', 'cancelled']),
@@ -21,7 +22,7 @@ export const PAYMENT_TRANSITIONS = {
   paid: new Set(['partially_refunded', 'refunded']),
   partially_refunded: new Set(['partially_refunded', 'refunded']),
   failed: new Set(['pending']),
-  expired: new Set(['pending']),
+  expired: new Set(['pending', 'paid']),
   cancelled: new Set([]),
   refunded: new Set([]),
 };
@@ -50,10 +51,11 @@ export function paymentConfig(env, isDemo = false) {
       provider: 'asaas',
       configured: true,
       sandbox,
-      baseUrl: sandbox ? 'https://sandbox.asaas.com/api' : 'https://api.asaas.com',
+      baseUrl: sandbox ? 'https://api-sandbox.asaas.com' : 'https://api.asaas.com',
       token: env.ASAAS_API_KEY,
       webhookToken: env.ASAAS_WEBHOOK_TOKEN || '',
-      supportedMethods: ['pix', 'credit_card'],
+      // The Asaas card charge path is not implemented yet; expose and accept Pix only.
+      supportedMethods: ['pix'],
     };
   }
   if (!isProd && (provider === 'sandbox' || !provider || isDemo)) {
@@ -71,6 +73,72 @@ export function paymentConfig(env, isDemo = false) {
     sandbox: !isProd,
     supportedMethods: [],
   };
+}
+
+function providerStatus(provider, status) {
+  if (provider === 'mercadopago') {
+    return ({
+      approved: 'paid', pending: 'pending', in_process: 'processing', rejected: 'failed',
+      cancelled: 'cancelled', refunded: 'refunded', charged_back: 'chargeback',
+    })[status] || null;
+  }
+  if (provider === 'asaas') {
+    return ({
+      PENDING: 'pending', CONFIRMED: 'paid', RECEIVED: 'paid',
+      AWAITING_RISK_ANALYSIS: 'processing', APPROVED_BY_RISK_ANALYSIS: 'pending',
+      REPROVED_BY_RISK_ANALYSIS: 'failed', OVERDUE: 'expired', DELETED: 'cancelled',
+      REFUNDED: 'refunded', PARTIALLY_REFUNDED: 'partially_refunded',
+      CHARGEBACK_REQUESTED: 'chargeback', CHARGEBACK_DISPUTE: 'chargeback',
+    })[status] || null;
+  }
+  return null;
+}
+
+async function fetchProviderPayment(provider, providerPaymentId, env) {
+  const cfg = paymentConfig(env);
+  if (!cfg.configured || cfg.provider !== provider || provider === 'sandbox') {
+    throw new InputError('O provedor não está configurado para consulta financeira.', 503);
+  }
+  const url = provider === 'mercadopago'
+    ? 'https://api.mercadopago.com/v1/payments/' + encodeURIComponent(providerPaymentId)
+    : cfg.baseUrl + '/v3/payments/' + encodeURIComponent(providerPaymentId);
+  const response = await fetch(url, {
+    headers: provider === 'mercadopago'
+      ? { Authorization: 'Bearer ' + cfg.token }
+      : { access_token: cfg.token },
+    signal: AbortSignal.timeout(8000),
+  });
+  if (!response.ok) throw new Error('provider_http_' + response.status);
+  const result = await response.json();
+  if (String(result.id || '') !== String(providerPaymentId)) throw new Error('provider_id_mismatch');
+  return result;
+}
+
+function providerPaymentMatch(provider, remote, payment) {
+  const amount = Math.round(Number(provider === 'mercadopago' ? remote.transaction_amount : remote.value) * 100);
+  const reference = String(provider === 'mercadopago' ? remote.external_reference : remote.externalReference || '');
+  const currencyMatches = provider !== 'mercadopago' || remote.currency_id === 'BRL';
+  return {
+    matches: reference === payment.order_id && amount === Number(payment.amount) && currencyMatches,
+    amount: Number.isFinite(amount) ? amount : -1,
+    referenceMatches: reference === payment.order_id,
+    currencyMatches,
+  };
+}
+
+async function recordPaymentDivergence(db, payment, providerAmount, reason, checkedAt) {
+  const existing = await db.prepare(
+    `SELECT id FROM reconciliations WHERE owner = ? AND payment_id = ? AND status = 'divergent' ORDER BY checked_at DESC LIMIT 1`,
+  ).bind(payment.owner, payment.id).first();
+  if (existing) {
+    await db.prepare(`UPDATE reconciliations SET provider_amount = ?, notes = ?, checked_at = ? WHERE owner = ? AND id = ?`)
+      .bind(providerAmount, reason, checkedAt, payment.owner, existing.id).run();
+    return;
+  }
+  await db.prepare(
+    `INSERT INTO reconciliations (owner, id, payment_id, order_id, expected_amount, provider_amount, status, notes, checked_at)
+     VALUES (?, ?, ?, ?, ?, ?, 'divergent', ?, ?)`,
+  ).bind(payment.owner, 'rec-' + crypto.randomUUID(), payment.id, payment.order_id, payment.amount, providerAmount, reason, checkedAt).run();
 }
 
 export async function createPaymentCharge(db, env, {
@@ -103,6 +171,50 @@ export async function createPaymentCharge(db, env, {
   if (!cfg.configured) {
     throw new InputError('O provedor de pagamento comercial ainda não está configurado neste ambiente.', 503);
   }
+  if (!cfg.supportedMethods.includes(method)) {
+    throw new InputError('Esta forma de pagamento ainda não está habilitada para o provedor configurado.', 400);
+  }
+
+  const activePayment = await db.prepare(
+    `SELECT * FROM payments WHERE owner = ? AND order_id = ? AND status IN ('pending', 'processing')
+     ORDER BY created_at DESC LIMIT 1`,
+  ).bind(owner, order.id).first();
+  if (activePayment) return activePayment;
+
+  order = {
+    ...order,
+    customer_name: await revealSensitive(env, 'order:' + owner + ':' + order.id + ':customer_name', order.customer_name),
+    customer_cpf: await revealSensitive(env, 'order:' + owner + ':' + order.id + ':customer_cpf', order.customer_cpf),
+    customer_phone: await revealSensitive(env, 'order:' + owner + ':' + order.id + ':customer_phone', order.customer_phone),
+  };
+
+  const lockToken = crypto.randomUUID();
+  const lockNow = new Date().toISOString();
+  const lockUntil = new Date(Date.now() + 2 * 60 * 1000).toISOString();
+  const lock = await db.prepare(
+    `INSERT INTO payment_creation_locks (owner, order_id, lock_token, expires_at, created_at)
+     VALUES (?, ?, ?, ?, ?)
+     ON CONFLICT (owner, order_id) DO UPDATE SET lock_token = excluded.lock_token,
+       expires_at = excluded.expires_at, created_at = excluded.created_at
+     WHERE payment_creation_locks.expires_at <= ?`,
+  ).bind(owner, order.id, lockToken, lockUntil, lockNow, lockNow).run();
+  if (!lock.meta.changes) {
+    const racingPayment = await db.prepare(
+      `SELECT * FROM payments WHERE owner = ? AND order_id = ? AND status IN ('pending', 'processing')
+       ORDER BY created_at DESC LIMIT 1`,
+    ).bind(owner, order.id).first();
+    if (racingPayment) return racingPayment;
+    throw new InputError('A criação da cobrança ainda está em andamento. Tente novamente em instantes.', 409);
+  }
+  const paymentAfterLock = await db.prepare(
+    `SELECT * FROM payments WHERE owner = ? AND order_id = ? AND status IN ('pending', 'processing')
+     ORDER BY created_at DESC LIMIT 1`,
+  ).bind(owner, order.id).first();
+  if (paymentAfterLock) {
+    await db.prepare('DELETE FROM payment_creation_locks WHERE owner = ? AND order_id = ? AND lock_token = ?')
+      .bind(owner, order.id, lockToken).run();
+    return paymentAfterLock;
+  }
 
   const paymentId = 'pay-' + crypto.randomUUID();
   const now = new Date();
@@ -121,6 +233,9 @@ export async function createPaymentCharge(db, env, {
   let cardBrand = '';
   let cardLast4 = '';
   let metadata = {};
+  let remoteTargetStatus = null;
+  let remotePaidAt = null;
+  let remoteFeeAmount = null;
 
   if (cfg.provider === 'sandbox') {
     providerPaymentId = 'sbx_' + paymentId.slice(4, 22);
@@ -228,6 +343,38 @@ export async function createPaymentCharge(db, env, {
       metadata = { preferenceId: pref.id };
     }
   } else if (cfg.provider === 'asaas') {
+    const lookupUrl = new URL(cfg.baseUrl + '/v3/payments');
+    lookupUrl.searchParams.set('externalReference', order.id);
+    const lookupResponse = await fetch(lookupUrl, {
+      headers: { access_token: cfg.token },
+      signal: AbortSignal.timeout(8000),
+    });
+    if (!lookupResponse.ok) throw new InputError('Não foi possível verificar cobranças anteriores no Asaas. Tente novamente.', 502);
+    const lookup = await lookupResponse.json();
+    const priorPayments = (Array.isArray(lookup.data) ? lookup.data : []).filter(item => String(item.externalReference || '') === order.id);
+    if (priorPayments.length > 1) throw new InputError('Há cobranças anteriores para este pedido no Asaas. Revise-as antes de tentar novamente.', 409);
+    if (priorPayments.length === 1) {
+      const prior = priorPayments[0];
+      const priorAmount = Math.round(Number(prior.value) * 100);
+      if (!prior.id || priorAmount !== Number(order.total)) {
+        throw new InputError('Uma cobrança anterior no Asaas diverge do valor do pedido. Encaminhe para revisão.', 409);
+      }
+      const localPrior = await db.prepare('SELECT * FROM payments WHERE owner = ? AND order_id = ? AND provider = ? AND provider_payment_id = ?')
+        .bind(owner, order.id, 'asaas', String(prior.id)).first();
+      if (localPrior) {
+        await db.prepare('DELETE FROM payment_creation_locks WHERE owner = ? AND order_id = ? AND lock_token = ?')
+          .bind(owner, order.id, lockToken).run();
+        return localPrior;
+      }
+      providerPaymentId = String(prior.id);
+      checkoutUrl = prior.invoiceUrl || '';
+      remoteTargetStatus = providerStatus('asaas', String(prior.status || ''));
+      if (!remoteTargetStatus) throw new InputError('A cobrança anterior tem um status desconhecido no Asaas. Revise antes de tentar novamente.', 409);
+      remotePaidAt = prior.paymentDate || prior.clientPaymentDate || null;
+      remoteFeeAmount = prior.value != null && prior.netValue != null
+        ? Math.max(0, Math.round((Number(prior.value) - Number(prior.netValue)) * 100)) : null;
+      metadata = { asaasStatus: prior.status, recoveredByExternalReference: true };
+    } else {
     const custRes = await fetch(cfg.baseUrl + '/v3/customers', {
       method: 'POST',
       headers: { access_token: cfg.token, 'Content-Type': 'application/json' },
@@ -259,8 +406,14 @@ export async function createPaymentCharge(db, env, {
     if (!payRes.ok || !payData.id) throw new InputError('Falha ao gerar cobrança no Asaas.', 502);
     providerPaymentId = String(payData.id);
     checkoutUrl = payData.invoiceUrl || '';
+    metadata = { asaasStatus: payData.status };
+    remoteTargetStatus = providerStatus('asaas', String(payData.status || ''));
+    remotePaidAt = payData.paymentDate || payData.clientPaymentDate || null;
+    remoteFeeAmount = payData.value != null && payData.netValue != null
+      ? Math.max(0, Math.round((Number(payData.value) - Number(payData.netValue)) * 100)) : null;
+    }
     if (method === 'pix') {
-      const qrRes = await fetch(cfg.baseUrl + '/v3/payments/' + encodeURIComponent(payData.id) + '/pixQrCode', {
+      const qrRes = await fetch(cfg.baseUrl + '/v3/payments/' + encodeURIComponent(providerPaymentId) + '/pixQrCode', {
         headers: { access_token: cfg.token },
         signal: AbortSignal.timeout(8000),
       });
@@ -271,7 +424,6 @@ export async function createPaymentCharge(db, env, {
         pixQrCodeBase64 = qr.encodedImage || '';
       }
     }
-    metadata = { asaasStatus: payData.status };
   }
 
   const netAmount = order.total - feeAmount;
@@ -293,6 +445,19 @@ export async function createPaymentCharge(db, env, {
     ).bind('pev-' + crypto.randomUUID(), owner, paymentId, order.id, order.total, JSON.stringify({ provider: cfg.provider, method }), nowIso),
   ]);
 
+  await db.prepare('DELETE FROM payment_creation_locks WHERE owner = ? AND order_id = ? AND lock_token = ?')
+    .bind(owner, order.id, lockToken).run();
+  if (remoteTargetStatus && remoteTargetStatus !== 'pending') {
+    const created = await db.prepare('SELECT * FROM payments WHERE owner = ? AND id = ?').bind(owner, paymentId).first();
+    await applyPaymentStatusTransition(db, env, created, remoteTargetStatus, {
+      feeAmount: remoteFeeAmount,
+      paidAt: remotePaidAt,
+      reason: 'Status recuperado do Asaas por referência do pedido.',
+      actor: 'reconciliation',
+      rawPayload: { providerStatus: metadata.asaasStatus || '' },
+      isDemo,
+    });
+  }
   return await db.prepare('SELECT * FROM payments WHERE owner = ? AND id = ?').bind(owner, paymentId).first();
 }
 
@@ -320,6 +485,7 @@ export async function applyPaymentStatusTransition(db, env, payment, targetStatu
   const order = await db.prepare('SELECT * FROM orders WHERE owner = ? AND id = ?').bind(payment.owner, payment.order_id).first();
   if (!order) throw new InputError('Pedido vinculado ao pagamento não encontrado.', 404);
 
+  order.customer_name = await revealSensitive(env, 'order:' + payment.owner + ':' + order.id + ':customer_name', order.customer_name);
   const effectiveFee = feeAmount != null ? feeAmount : payment.fee_amount;
   const effectiveNet = payment.amount - effectiveFee;
   const effectivePaidAt = targetStatus === 'paid' ? (paidAt || now) : payment.paid_at;
@@ -363,9 +529,13 @@ export async function applyPaymentStatusTransition(db, env, payment, targetStatu
   }
 
   if (targetStatus === 'paid') {
+    const reconciliationStatus = order.total === payment.amount && order.order_status !== 'cancelled' ? 'matched' : 'divergent';
+    const reconciliationNotes = reconciliationStatus === 'divergent'
+      ? 'Pagamento confirmado após cancelamento local; pedido bloqueado para revisão administrativa.'
+      : '';
     statements.push(db.prepare(
       `INSERT INTO reconciliations (owner, id, payment_id, order_id, expected_amount, provider_amount, provider_fee, status, notes, checked_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, '', ?)`,
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     ).bind(
       order.owner,
       'rec-' + crypto.randomUUID(),
@@ -374,7 +544,8 @@ export async function applyPaymentStatusTransition(db, env, payment, targetStatu
       order.total,
       payment.amount,
       effectiveFee,
-      order.total === payment.amount ? 'matched' : 'divergent',
+      reconciliationStatus,
+      reconciliationNotes,
       now,
     ));
   }
@@ -423,11 +594,12 @@ async function verifyWebhookSignature(provider, request, rawBody, parsed, env) {
     const parts = Object.fromEntries(sigHeader.split(',').map(p => p.trim().split('=')));
     const ts = parts.ts || '';
     const v1 = parts.v1 || '';
-    const dataId = parsed?.data?.id || new URL(request.url).searchParams.get('data.id') || '';
+    const dataId = String(parsed?.data?.id || new URL(request.url).searchParams.get('data.id') || '');
     if (!ts || !v1 || !dataId) return false;
     const ageSeconds = Math.abs(Math.floor(Date.now() / 1000) - Number(ts));
     if (!Number.isFinite(ageSeconds) || ageSeconds > 300) return false;
-    const manifest = `id:${dataId};request-id:${reqId};ts:${ts};`;
+    const canonicalId = /^[0-9a-f-]+$/i.test(dataId) ? dataId.toLowerCase() : dataId;
+    const manifest = `id:${canonicalId};request-id:${reqId};ts:${ts};`;
     const expected = await hmacSha256Hex(secret, manifest);
     return timingSafeEqual(expected, v1);
   }
@@ -460,139 +632,207 @@ export async function handlePaymentWebhook(request, env, provider) {
   if (rawBody.length > 65536) return Response.json({ error: 'Payload excedeu o limite.' }, { status: 413 });
   let parsed;
   try { parsed = JSON.parse(rawBody); } catch { return Response.json({ error: 'JSON inválido.' }, { status: 400 }); }
-
   const validSig = await verifyWebhookSignature(provider, request, rawBody, parsed, env);
-  const externalEventId = String(parsed?.id || parsed?.event_id || (provider + ':' + (parsed?.data?.id || parsed?.payment?.id || crypto.randomUUID())));
-  const eventType = String(parsed?.type || parsed?.event || parsed?.action || 'payment.update');
+  const externalEventId = String(parsed?.id || parsed?.event_id || (provider + ':' + (parsed?.data?.id || parsed?.payment?.id || crypto.randomUUID())))
+    .replace(/[^\w.:@-]/g, '').slice(0, 160) || provider + ':' + crypto.randomUUID();
+  const eventType = String(parsed?.type || parsed?.event || parsed?.action || 'payment.update')
+    .replace(/[^\w.:-]/g, '').slice(0, 80) || 'payment.update';
   const now = new Date().toISOString();
 
   if (!validSig) {
     await db.prepare(
-      `INSERT INTO webhook_events (id, provider, external_event_id, event_type, signature_valid, status, payload_json, error_message, received_at)
-       VALUES (?, ?, ?, ?, 0, 'failed', ?, 'Assinatura ou timestamp inválido', ?)
-       ON CONFLICT (provider, external_event_id) DO UPDATE SET attempts = webhook_events.attempts + 1`,
-    ).bind('whk-' + crypto.randomUUID(), provider, 'invalid:' + externalEventId + ':' + crypto.randomUUID(), eventType, rawBody.slice(0, 4000), now).run();
+      "INSERT INTO webhook_events (id, provider, external_event_id, event_type, signature_valid, status, payload_json, error_message, received_at) " +
+      "VALUES (?, ?, ?, ?, 0, 'failed', '{}', 'Invalid signature or timestamp', ?) " +
+      "ON CONFLICT (provider, external_event_id) DO UPDATE SET attempts = webhook_events.attempts + 1",
+    ).bind('whk-' + crypto.randomUUID(), provider, 'invalid:' + crypto.randomUUID(), eventType, now).run();
     return Response.json({ error: 'Assinatura do webhook inválida.' }, { status: 401 });
   }
 
   const existing = await db.prepare('SELECT id, status FROM webhook_events WHERE provider = ? AND external_event_id = ?')
     .bind(provider, externalEventId).first();
-  if (existing && existing.status === 'processed') {
-    return Response.json({ ok: true, deduplicated: true });
-  }
+  if (existing?.status === 'processed') return Response.json({ ok: true, deduplicated: true });
 
-  const webhookRowId = existing?.id || ('whk-' + crypto.randomUUID());
+  const webhookRowId = existing?.id || 'whk-' + crypto.randomUUID();
   if (!existing) {
     await db.prepare(
-      `INSERT INTO webhook_events (id, provider, external_event_id, event_type, signature_valid, status, payload_json, received_at)
-       VALUES (?, ?, ?, ?, 1, 'received', ?, ?)`,
-    ).bind(webhookRowId, provider, externalEventId, eventType, rawBody.slice(0, 8000), now).run();
+      "INSERT INTO webhook_events (id, provider, external_event_id, event_type, signature_valid, status, payload_json, received_at) " +
+      "VALUES (?, ?, ?, ?, 1, 'received', '{}', ?)",
+    ).bind(webhookRowId, provider, externalEventId, eventType, now).run();
   }
 
   try {
-    let providerPaymentId = '';
-    let targetStatus = null;
-    let feeAmount = null;
-    let paidAt = null;
-
-    if (provider === 'mercadopago') {
-      providerPaymentId = String(parsed?.data?.id || '');
-      if (!providerPaymentId) {
-        await db.prepare(`UPDATE webhook_events SET status = 'ignored', processed_at = ? WHERE id = ?`).bind(now, webhookRowId).run();
-        return Response.json({ ok: true, ignored: true });
-      }
-      const cfg = paymentConfig(env);
-      if (cfg.provider === 'mercadopago' && cfg.token) {
-        const res = await fetch('https://api.mercadopago.com/v1/payments/' + encodeURIComponent(providerPaymentId), {
-          headers: { Authorization: 'Bearer ' + cfg.token },
-          signal: AbortSignal.timeout(8000),
-        });
-        if (!res.ok) throw new Error('Mercado Pago GET payment HTTP ' + res.status);
-        const mp = await res.json();
-        const mpMap = {
-          approved: 'paid',
-          pending: 'pending',
-          in_process: 'processing',
-          rejected: 'failed',
-          cancelled: 'cancelled',
-          refunded: 'refunded',
-          charged_back: 'refunded',
-        };
-        targetStatus = mpMap[mp.status] || null;
-        if (Array.isArray(mp.fee_details)) {
-          feeAmount = Math.round(mp.fee_details.reduce((acc, f) => acc + Number(f.amount || 0), 0) * 100);
-        }
-        paidAt = mp.date_approved || null;
-      }
-    } else if (provider === 'asaas') {
-      providerPaymentId = String(parsed?.payment?.id || '');
-      const asaasMap = {
-        PAYMENT_RECEIVED: 'paid',
-        PAYMENT_CONFIRMED: 'paid',
-        PAYMENT_OVERDUE: 'expired',
-        PAYMENT_DELETED: 'cancelled',
-        PAYMENT_REFUNDED: 'refunded',
-      };
-      targetStatus = asaasMap[parsed?.event] || null;
-      if (parsed?.payment?.netValue != null && parsed?.payment?.value != null) {
-        feeAmount = Math.max(0, Math.round((Number(parsed.payment.value) - Number(parsed.payment.netValue)) * 100));
-      }
-    } else if (provider === 'sandbox') {
-      providerPaymentId = String(parsed?.providerPaymentId || parsed?.data?.id || '');
-      targetStatus = String(parsed?.status || '');
-      if (parsed?.feeAmount != null) feeAmount = Number(parsed.feeAmount);
-    }
-
-    if (!providerPaymentId || !targetStatus) {
-      await db.prepare(`UPDATE webhook_events SET status = 'ignored', processed_at = ? WHERE id = ?`).bind(now, webhookRowId).run();
+    const providerPaymentId = String(provider === 'asaas'
+      ? parsed?.payment?.id || ''
+      : parsed?.data?.id || parsed?.providerPaymentId || '');
+    if (!providerPaymentId) {
+      await db.prepare('UPDATE webhook_events SET status = ?, processed_at = ? WHERE id = ?')
+        .bind('ignored', now, webhookRowId).run();
       return Response.json({ ok: true, ignored: true });
     }
 
-    const payment = await db.prepare('SELECT * FROM payments WHERE provider = ? AND provider_payment_id = ?')
-      .bind(provider, providerPaymentId).first();
+    let payment;
+    let remote;
+    if (provider === 'sandbox') {
+      if (env.KORE_ENV === 'production') throw new InputError('Webhook sandbox indisponível em produção.', 401);
+      payment = await db.prepare('SELECT * FROM payments WHERE provider = ? AND provider_payment_id = ?')
+        .bind(provider, providerPaymentId).first();
+      remote = { id: providerPaymentId, status: String(parsed?.status || ''), fee: Number(parsed?.feeAmount || 0) };
+    } else {
+      remote = await fetchProviderPayment(provider, providerPaymentId, env);
+      payment = await db.prepare('SELECT * FROM payments WHERE provider = ? AND provider_payment_id = ?')
+        .bind(provider, providerPaymentId).first();
+      if (!payment && provider === 'mercadopago' && remote.external_reference) {
+        payment = await db.prepare('SELECT * FROM payments WHERE provider = ? AND order_id = ? ORDER BY created_at DESC LIMIT 1')
+          .bind(provider, String(remote.external_reference)).first();
+      }
+    }
 
     if (!payment) {
-      await db.prepare(`UPDATE webhook_events SET status = 'ignored', error_message = 'Pagamento não localizado', processed_at = ? WHERE id = ?`)
-        .bind(now, webhookRowId).run();
+      await db.prepare('UPDATE webhook_events SET status = ?, error_message = ?, processed_at = ? WHERE id = ?')
+        .bind('ignored', 'Payment not located', now, webhookRowId).run();
+      return Response.json({ ok: true, ignored: true });
+    }
+    if (provider === 'mercadopago' && payment.provider_payment_id !== providerPaymentId) {
+      await db.prepare('UPDATE payments SET provider_payment_id = ?, updated_at = ? WHERE owner = ? AND id = ?')
+        .bind(providerPaymentId, now, payment.owner, payment.id).run();
+      payment.provider_payment_id = providerPaymentId;
+    }
+
+    await db.prepare('UPDATE webhook_events SET owner = ?, payment_id = ?, payload_json = ? WHERE id = ?')
+      .bind(payment.owner, payment.id, JSON.stringify({ providerPaymentId }), webhookRowId).run();
+
+    const match = provider === 'sandbox' ? { matches: true, amount: payment.amount } : providerPaymentMatch(provider, remote, payment);
+    if (!match.matches) {
+      await recordPaymentDivergence(db, payment, match.amount, 'Divergência de referência, valor ou moeda no provedor.', now);
+      await db.prepare('UPDATE webhook_events SET status = ?, error_message = ?, processed_at = ? WHERE id = ?')
+        .bind('processed', 'Divergência encaminhada para revisão', now, webhookRowId).run();
+      return Response.json({ ok: true, divergent: true });
+    }
+
+    const targetStatus = provider === 'sandbox' ? remote.status : providerStatus(provider, remote.status);
+    if (targetStatus === 'chargeback') {
+      await recordPaymentDivergence(db, payment, match.amount, 'Provedor reportou contestação ou chargeback; revisão manual necessária.', now);
+      await db.prepare('UPDATE webhook_events SET status = ?, error_message = ?, processed_at = ? WHERE id = ?')
+        .bind('processed', 'Chargeback encaminhado para revisão', now, webhookRowId).run();
+      return Response.json({ ok: true, divergent: true });
+    }
+    if (!targetStatus) {
+      await db.prepare('UPDATE webhook_events SET status = ?, processed_at = ? WHERE id = ?')
+        .bind('ignored', now, webhookRowId).run();
       return Response.json({ ok: true, ignored: true });
     }
 
+    const feeAmount = provider === 'sandbox'
+      ? remote.fee
+      : provider === 'mercadopago'
+        ? Math.round((remote.fee_details || []).reduce((sum, item) => sum + Number(item.amount || 0), 0) * 100)
+        : remote.value != null && remote.netValue != null
+          ? Math.max(0, Math.round((Number(remote.value) - Number(remote.netValue)) * 100))
+          : null;
     const result = await applyPaymentStatusTransition(db, env, payment, targetStatus, {
       providerEventId: externalEventId,
       feeAmount,
-      paidAt,
-      reason: `Webhook ${provider} (${eventType})`,
+      paidAt: provider === 'mercadopago' ? remote.date_approved || null : null,
+      reason: 'Webhook ' + provider + ' (' + eventType + ')',
       actor: 'webhook',
-      rawPayload: parsed,
+      rawPayload: { providerStatus: remote.status },
     });
-
-    await db.prepare(`UPDATE webhook_events SET status = 'processed', processed_at = ? WHERE id = ?`).bind(now, webhookRowId).run();
+    await db.prepare('UPDATE webhook_events SET status = ?, processed_at = ? WHERE id = ?')
+      .bind('processed', now, webhookRowId).run();
     return Response.json({ ok: true, ...result });
   } catch (error) {
-    await db.prepare(`UPDATE webhook_events SET status = 'failed', error_message = ?, attempts = attempts + 1 WHERE id = ?`)
-      .bind(String(error.message || 'Erro interno').slice(0, 240), webhookRowId).run();
+    const safeError = error.message === 'provider_id_mismatch'
+      ? 'Provider ID mismatch'
+      : 'Provider lookup or payment processing failed';
+    await db.prepare('UPDATE webhook_events SET status = ?, error_message = ?, attempts = attempts + 1 WHERE id = ?')
+      .bind('failed', safeError, webhookRowId).run();
     return Response.json({ error: 'Falha ao processar webhook.' }, { status: 500 });
   }
 }
-
 export async function reconcilePayments(db, env, owner) {
   const now = new Date().toISOString();
-  const expired = await db.prepare(
-    `SELECT * FROM payments WHERE owner = ? AND status IN ('pending', 'processing') AND expires_at IS NOT NULL AND expires_at <= ?`,
-  ).bind(owner, now).all();
-
-  let expiredCount = 0;
-  for (const pay of expired.results) {
-    const res = await applyPaymentStatusTransition(db, env, pay, 'expired', {
-      reason: 'Prazo de pagamento expirado na conciliação',
-      actor: 'reconciliation',
-    });
-    if (res.changed) expiredCount++;
+  const cfg = paymentConfig(env);
+  if (!owner || !cfg.configured || cfg.provider === 'sandbox') {
+    return { checkedCount: 0, changedCount: 0, divergentCount: 0, failureCount: 0, unavailable: true, checkedAt: now };
   }
 
-  return { expiredCount, checkedAt: now };
-}
+  const candidates = await db.prepare(
+    "SELECT * FROM payments WHERE owner = ? AND provider = ? AND status IN ('pending', 'processing') " +
+    'AND COALESCE(next_reconciliation_at, created_at) <= ? ' +
+    'ORDER BY COALESCE(next_reconciliation_at, created_at) ASC LIMIT 50',
+  ).bind(owner, cfg.provider, now).all();
+  let checkedCount = 0;
+  let changedCount = 0;
+  let divergentCount = 0;
+  let failureCount = 0;
 
+  for (const payment of candidates.results) {
+    const lease = new Date(Date.now() + 10 * 60 * 1000).toISOString();
+    const claim = await db.prepare(
+      'UPDATE payments SET reconciliation_attempts = reconciliation_attempts + 1, next_reconciliation_at = ? ' +
+      "WHERE owner = ? AND id = ? AND status IN ('pending', 'processing') " +
+      'AND COALESCE(next_reconciliation_at, created_at) <= ?',
+    ).bind(lease, owner, payment.id, now).run();
+    if (!claim.meta.changes) continue;
+    const attempts = Number(payment.reconciliation_attempts || 0) + 1;
+    checkedCount++;
+
+    try {
+      const remote = await fetchProviderPayment(payment.provider, payment.provider_payment_id, env);
+      const match = providerPaymentMatch(payment.provider, remote, payment);
+      if (!match.matches) {
+        await recordPaymentDivergence(db, payment, match.amount, 'Divergência de referência, valor ou moeda na conciliação.', now);
+        await db.prepare('UPDATE payments SET next_reconciliation_at = ? WHERE owner = ? AND id = ?')
+          .bind(new Date(Date.now() + 6 * 60 * 60 * 1000).toISOString(), owner, payment.id).run();
+        divergentCount++;
+        continue;
+      }
+
+      const targetStatus = providerStatus(payment.provider, remote.status);
+      if (targetStatus === 'chargeback') {
+        await recordPaymentDivergence(db, payment, match.amount, 'Provedor reporta chargeback; revisão manual necessária.', now);
+        await db.prepare('UPDATE payments SET next_reconciliation_at = ? WHERE owner = ? AND id = ?')
+          .bind(new Date(Date.now() + 6 * 60 * 60 * 1000).toISOString(), owner, payment.id).run();
+        divergentCount++;
+        continue;
+      }
+
+      if (targetStatus) {
+        const feeAmount = payment.provider === 'mercadopago'
+          ? Math.round((remote.fee_details || []).reduce((sum, item) => sum + Number(item.amount || 0), 0) * 100)
+          : remote.value != null && remote.netValue != null
+            ? Math.max(0, Math.round((Number(remote.value) - Number(remote.netValue)) * 100))
+            : null;
+        const result = await applyPaymentStatusTransition(db, env, payment, targetStatus, {
+          feeAmount,
+          paidAt: payment.provider === 'mercadopago' ? remote.date_approved || null : null,
+          reason: 'Conciliação autenticada com o provedor',
+          actor: 'reconciliation',
+          rawPayload: { providerStatus: remote.status },
+        });
+        if (result.changed) changedCount++;
+        if (result.outOfOrder) divergentCount++;
+      } else {
+        await db.prepare(
+          'INSERT INTO payment_events (id, owner, payment_id, order_id, event_type, amount, payload_json, created_at) ' +
+          "VALUES (?, ?, ?, ?, 'reconciliation_unmapped_status', ?, ?, ?)",
+        ).bind('pev-' + crypto.randomUUID(), owner, payment.id, payment.order_id, payment.amount,
+          JSON.stringify({ providerStatus: String(remote.status || '').slice(0, 80) }), now).run();
+      }
+
+      await db.prepare(
+        'UPDATE payments SET reconciliation_attempts = 0, next_reconciliation_at = ? ' +
+        "WHERE owner = ? AND id = ? AND status IN ('pending', 'processing')",
+      ).bind(new Date(Date.now() + 15 * 60 * 1000).toISOString(), owner, payment.id).run();
+    } catch {
+      failureCount++;
+      const retryMinutes = Math.min(360, 5 * (2 ** Math.min(attempts - 1, 6)));
+      await db.prepare('UPDATE payments SET next_reconciliation_at = ? WHERE owner = ? AND id = ?')
+        .bind(new Date(Date.now() + retryMinutes * 60 * 1000).toISOString(), owner, payment.id).run();
+    }
+  }
+  return { checkedCount, changedCount, divergentCount, failureCount, checkedAt: now };
+}
 export async function handleAdminFinance(request, db, env, ctx) {
   const noStore = { 'Cache-Control': 'private, no-store' };
   const url = new URL(request.url);
@@ -615,8 +855,8 @@ export async function handleAdminFinance(request, db, env, ctx) {
       db.prepare(
         `SELECT id, provider, external_event_id AS externalEventId, event_type AS eventType, signature_valid AS signatureValid,
                 status, error_message AS errorMessage, attempts, received_at AS receivedAt, processed_at AS processedAt
-         FROM webhook_events ORDER BY received_at DESC LIMIT 80`,
-      ),
+         FROM webhook_events WHERE owner = ? ORDER BY received_at DESC LIMIT 80`,
+      ).bind(ctx.owner),
     ]);
     return Response.json({
       payments: payments.results,

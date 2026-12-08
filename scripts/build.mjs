@@ -5,6 +5,22 @@ import { fileURLToPath } from 'node:url';
 
 const root = fileURLToPath(new URL('../', import.meta.url));
 
+export function validCronExpression(expression) {
+  const ranges = [[0, 59], [0, 23], [1, 31], [1, 12], [0, 7]];
+  const fields = String(expression || '').trim().split(/\s+/);
+  if (fields.length !== 5) return false;
+  return fields.every((field, index) => field.split(',').every(part => {
+    const pieces = part.split('/');
+    if (pieces.length > 2) return false;
+    const [base, step] = pieces;
+    if (step != null && (!/^\d+$/.test(step) || Number(step) < 1 || Number(step) > ranges[index][1] - ranges[index][0] + 1)) return false;
+    if (base === '*') return true;
+    const bounds = base.split('-').map(Number);
+    if (bounds.length > 2 || bounds.some(value => !Number.isInteger(value) || value < ranges[index][0] || value > ranges[index][1])) return false;
+    return bounds.length === 1 || bounds[0] <= bounds[1];
+  }));
+}
+
 async function bundleClient(publicDemo, schema) {
   const result = await build({
     absWorkingDir: root,
@@ -99,6 +115,10 @@ export async function buildSite() {
   const publicDemo = process.env.KORE_PUBLIC_DEMO !== '0';
   const databaseId = process.env.KORE_D1_DATABASE_ID?.trim();
   const imageBucket = process.env.KORE_IMAGES_BUCKET?.trim();
+  const reconciliationCron = process.env.KORE_RECONCILIATION_CRON?.trim() || '*/15 * * * *';
+  if (!publicDemo && !validCronExpression(reconciliationCron)) {
+    throw new Error('KORE_RECONCILIATION_CRON deve conter uma expressão Cron de cinco campos.');
+  }
   if (!publicDemo && databaseId && !/^[\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12}$/i.test(databaseId)) {
     throw new Error('KORE_D1_DATABASE_ID deve ser o ID do banco D1 no Cloudflare.');
   }
@@ -106,6 +126,7 @@ export async function buildSite() {
     name: process.env.KORE_WORKER_NAME?.trim() || 'kore-supplyflow',
     main: publicDemo ? 'public-demo.js' : 'cloudflare.js',
     compatibility_date: '2025-10-01',
+    ...(!publicDemo ? { triggers: { crons: [reconciliationCron] }, limits: { cpu_ms: 1000 } } : {}),
     d1_databases: publicDemo ? [] : [{
       binding: manifest.d1,
       database_name: process.env.KORE_D1_DATABASE_NAME?.trim() || 'supplyflow',

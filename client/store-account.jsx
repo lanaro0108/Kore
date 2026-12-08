@@ -14,10 +14,22 @@ const orderStatusLabel = {
   refunded: 'Estornado',
 };
 
+const authLinkTokens = (() => {
+  const url = new URL(window.location.href);
+  const fragment = new URLSearchParams(url.hash.slice(1));
+  const initialReset = fragment.get('reset') || url.searchParams.get('reset') || '';
+  const initialVerify = fragment.get('verify') || url.searchParams.get('verify') || '';
+  if (initialReset || initialVerify) {
+    url.hash = '';
+    url.searchParams.delete('reset');
+    url.searchParams.delete('verify');
+    window.history.replaceState(window.history.state, '', url.pathname + url.search);
+  }
+  return { initialReset, initialVerify };
+})();
+
 export function AuthPanel({ onAuthenticated, redirectNote = '' }) {
-  const params = new URLSearchParams(window.location.search);
-  const initialReset = params.get('reset') || '';
-  const initialVerify = params.get('verify') || '';
+  const { initialReset, initialVerify } = authLinkTokens;
   const [mode, setMode] = useState(initialReset ? 'reset' : 'login');
   const [name, setName] = useState('');
   const [email, setEmail] = useState('');

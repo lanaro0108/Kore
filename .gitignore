@@ -3,4 +3,5 @@ dist/
 .local/
 .wrangler/
 .env*
+!.env.example
 *.log

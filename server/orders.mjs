@@ -5,8 +5,9 @@ import { ORDER_TRANSITIONS } from './payments.mjs';
 import { adjustOwnStock, releaseOrderReservations, reserveOwnStockForOrder } from './stock.mjs';
 import { sendNotification } from './notifications.mjs';
 import { recordAudit, requirePermission } from './workspace.mjs';
+import { protectSensitive, revealSensitive, revealSensitiveJson } from './data-protection.mjs';
 
-export async function loadOrdersWorkspace(db, owner) {
+export async function loadOrdersWorkspace(db, env, owner) {
   const [orders, items, history, shipments, shipmentEvents, returns, stockMovements, pricingRules, orderInvoices, fiscalEvents, notifications] = await db.batch([
     db.prepare(
       `SELECT id, number, customer_id AS customerId, customer_name AS customerName, customer_email AS customerEmail,
@@ -80,13 +81,15 @@ export async function loadOrdersWorkspace(db, owner) {
   }
 
   return {
-    orders: orders.results.map(o => ({
+    orders: await Promise.all(orders.results.map(async o => ({
       ...o,
-      shippingAddress: (() => { try { return JSON.parse(o.shippingAddressJson || '{}'); } catch { return {}; } })(),
+      customerName: await revealSensitive(env, 'order:' + owner + ':' + o.id + ':customer_name', o.customerName),
+      customerPhone: await revealSensitive(env, 'order:' + owner + ':' + o.id + ':customer_phone', o.customerPhone),
+      shippingAddress: await revealSensitiveJson(env, 'order:' + owner + ':' + o.id + ':shipping_address_json', o.shippingAddressJson),
       items: itemsByOrder.get(o.id) || [],
       history: historyByOrder.get(o.id) || [],
       shipments: shipmentsByOrder.get(o.id) || [],
-    })),
+    }))),
     shipmentEvents: shipmentEvents.results,
     returns: returns.results,
     stockMovements: stockMovements.results,
@@ -103,7 +106,7 @@ export async function handleAdminOrdersApi(request, db, env, ctx) {
 
   if (request.method === 'GET') {
     requirePermission(ctx, 'orders.read');
-    const data = await loadOrdersWorkspace(db, ctx.owner);
+    const data = await loadOrdersWorkspace(db, env, ctx.owner);
     return Response.json(data, { headers: noStore });
   }
 
@@ -122,6 +125,8 @@ export async function handleAdminOrdersApi(request, db, env, ctx) {
       const customerName = str(body.customerName, 'nome do cliente', 120, true);
       const customerEmail = str(body.customerEmail, 'e-mail do cliente', 160);
       const customerPhone = str(body.customerPhone, 'telefone', 30);
+      const protectedCustomerName = await protectSensitive(env, 'order:' + ctx.owner + ':' + reqId + ':customer_name', customerName);
+      const protectedCustomerPhone = await protectSensitive(env, 'order:' + ctx.owner + ':' + reqId + ':customer_phone', customerPhone);
       const freight = Number(body.freight || 0);
       const fees = Number(body.fees || 0);
       const discount = Number(body.discount || 0);
@@ -182,7 +187,7 @@ export async function handleAdminOrdersApi(request, db, env, ctx) {
             internal_notes, ordered_day, created_at, updated_at
           ) VALUES (?, ?, ?, ?, ?, ?, 'admin', ?, ?, 'none', 'pending', 'none', ?, ?, ?, ?, ?, 'manual', 'manual', ?, ?, ?, ?)`,
         ).bind(
-          ctx.owner, reqId, orderNumber, customerName, customerEmail, customerPhone,
+          ctx.owner, reqId, orderNumber, protectedCustomerName, customerEmail, protectedCustomerPhone,
           orderStatus, paymentStatus, subtotal, discount, freight, fees, total,
           str(body.internalNotes, 'observações internas', 500), body.day || today(), now, now,
         ),
@@ -240,12 +245,13 @@ export async function handleAdminOrdersApi(request, db, env, ctx) {
 
       if (nextStatus === 'cancelled' && order.order_status !== 'cancelled') {
         await releaseOrderReservations(db, ctx.owner, orderId, reason, ctx.userId || ctx.identity, 'released');
+        const customerName = await revealSensitive(env, 'order:' + ctx.owner + ':' + orderId + ':customer_name', order.customer_name);
         if (order.customer_email) {
           await sendNotification(db, env, {
             owner: ctx.owner,
             template: 'order_cancelled',
             recipient: order.customer_email,
-            data: { name: order.customer_name, orderNumber: order.number, reason },
+            data: { name: customerName, orderNumber: order.number, reason },
             referenceType: 'order',
             referenceId: orderId,
             idempotencyKey: `cancelled:${orderId}`,
@@ -253,11 +259,12 @@ export async function handleAdminOrdersApi(request, db, env, ctx) {
           });
         }
       } else if (nextStatus === 'preparing' && order.order_status !== 'preparing' && order.customer_email) {
+        const customerName = await revealSensitive(env, 'order:' + ctx.owner + ':' + orderId + ':customer_name', order.customer_name);
         await sendNotification(db, env, {
           owner: ctx.owner,
           template: 'order_preparing',
           recipient: order.customer_email,
-          data: { name: order.customer_name, orderNumber: order.number },
+          data: { name: customerName, orderNumber: order.number },
           referenceType: 'order',
           referenceId: orderId,
           idempotencyKey: `preparing:${orderId}`,

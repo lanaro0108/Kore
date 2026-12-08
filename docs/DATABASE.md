@@ -1,36 +1,51 @@
 # Banco de dados
 
-## Migrações
+## Migrações versionadas
 
-- `0000_supplyflow.sql`: workspaces, fornecedores, produtos, ofertas, preços e vendas.
-- `0001_invoices.sql`: rascunhos e status da NF-e por venda e ambiente.
-- `0002_sheet_imports.sql`: histórico idempotente de planilhas e códigos por fornecedor.
-- `0003_storefront.sql`: metadados comerciais, publicação, estoque próprio, códigos OEM, motocicletas, aplicações e mapeamento das colunas de importação.
-- `0004_store_merchandising.sql`: galeria de fotos adicionais e flag de destaques. Preserva as capas existentes.
+| Migração | Conteúdo |
+|---|---|
+| `0000_supplyflow.sql` | Workspaces, fornecedores, produtos, ofertas, cotações, vendas e preços. |
+| `0001_invoices.sql` | Rascunhos e status fiscal por venda e ambiente. |
+| `0002_sheet_imports.sql` | Histórico de importações e mapeamentos de planilha. |
+| `0003_storefront.sql` | Loja, estoque próprio, OEM, motocicletas, compatibilidade e publicação. |
+| `0004_store_merchandising.sql` | Imagens de galeria e destaques. |
+| `0005_workspace_rbac_audit.sql` | Organização, permissões, auditoria e sessões administrativas. |
+| `0006_customers_carts_stock.sql` | Consumidores, endereços, carrinho, sessões, tokens e reservas. |
+| `0007_orders_payments_logistics_fiscal.sql` | Pedidos, itens, pagamentos, webhooks, conciliações, entregas, NF-e e notificações. |
+| `0008_secure_operations.sql` | Locks/idempotência/reconciliação, retenção de notificações, limpeza de dados sensíveis antigos e revogação de links antigos potencialmente expostos. |
 
-`0003` só adiciona colunas/tabelas/índices; produtos antigos recebem defaults e começam despublicados. Não renomeia nem remove campos, vendas, cotações ou documentos fiscais. Aplicar em desenvolvimento local é automático; em D1 remoto exige o comando registrado em `DEPLOYMENT.md` e backup/verificação prévios.
+Não edite migrações que já possam ter sido aplicadas. Faça migrações aditivas numeradas e teste em banco isolado antes do D1 remoto. A inicialização local aplica as migrações automaticamente; o D1 remoto exige backup e aplicação explícita.
 
-## Modelo usado pela Fase 1
+## Proteção de dados existentes
 
-- `products`: continua sendo o cadastro central; preços em centavos; detalhes de loja, slug, imagem, status de publicação e `own_stock` inteiro.
-- `product_gallery_images`: chaves de até cinco imagens adicionais por produto, ordenadas por criação. Os bytes ficam no R2 ou disco local. Sem capa, a primeira foto da galeria serve como imagem do catálogo.
-- `offers` e `prices`: continuam representando disponibilidade e preço informados por fornecedores. `prices.stock` nunca é convertido em estoque próprio.
-- `product_oems`: vários códigos OEM por produto.
-- `motorcycles`: marca, modelo e versão deduplicados por owner.
-- `product_fitments`: produto, motocicleta, faixa inclusiva de anos e observação. Check constraint limita ano a 1885–2100 e exige início menor ou igual ao fim.
-- `supplier_import_mappings`: índices das colunas de código, preço e estoque lembrados por fornecedor.
-- `sales` e `invoices`: modelo fiscal/comercial antigo preservado; uma venda ainda contém um produto.
+Depois de configurar `KORE_DATA_ACTIVE_KEY_ID` e `KORE_DATA_KEYS` no Worker, entre no painel administrativo e execute no console do navegador, no hostname protegido:
 
-FKs compostas mantêm o isolamento pelo owner. Índices cobrem publicação/categoria, OEM e busca de aplicação. A loja faz contagem e busca paginada. Dados sem aplicação cadastrada são apresentados como compatibilidade a confirmar.
+```js
+await fetch('/api/privacy/protect-data?mode=live', {
+  method: 'POST',
+  headers: { 'content-type': 'application/json' },
+  body: '{}',
+}).then(response => response.json())
+```
 
-## Atualização diária do fornecedor
+O endpoint exige a permissão `customers.read`, usa lotes limitados e retorna contagens por tabela. Repita até todas as contagens `processed` serem zero. A rotina migra `customers`, `customer_addresses`, `orders`, `sales`, `invoices` e `order_invoices` para a chave ativa. Não execute a primeira leitura comercial antes da migração: em produção, leituras de dados pessoais legados sem envelope falham com 503.
 
-O arquivo CSV/XLSX é carregado pelo painel. Na primeira vez, o operador associa colunas e códigos que ainda não foram reconhecidos; o sistema guarda o mapeamento por fornecedor. A importação registra cotações e estoque informado com dia, mantém histórico e aceita repetição idempotente. O catálogo usa apenas o último registro do dia e não mostra sua quantidade. Se uma planilha marcada completa não repetir um item que estava na cotação completa anterior do mesmo dia, esse dado antigo deixa de sustentar a disponibilidade pública.
+Proteja a chave fora do D1 e dos backups do banco. Uma exportação D1 isolada não recupera os campos criptografados. Para rotação, mantenha as chaves antigas em `KORE_DATA_KEYS`, troque o ID/chave ativa, repita o endpoint até terminar e só remova uma chave antiga após confirmar que nenhuma coluna ainda usa seu ID. Perder todas as chaves correspondentes torna esses dados irrecuperáveis.
 
-A entrada ainda depende de alguém carregar/confirmar o arquivo. Mensagem de WhatsApp, PDF/catálogo fechado e download automático não são interpretados nesta entrega. Arquivo sem associação resolvida continua exigindo revisão humana.
+`customers.email` e `orders.customer_email` permanecem em claro para login e comunicação. Planeje controles de acesso e retenção para esses campos também.
 
-## Valores, datas e backup
+## Backup e recuperação
 
-Valores monetários seguem centavos. Datas de operação são `YYYY-MM-DD`; data comercial é gerada com `America/Sao_Paulo`. As migrações funcionam tanto com SQLite local quanto com D1. Antes de atualização remota, exporte o banco e faça uma cópia dos objetos R2 referenciados e guarde cópia fora do Worker. Configure a recuperação compatível com o plano D1 da conta e teste a restauração em ambiente separado. Não há job de exportação/restauração automatizado neste repositório.
+Antes de uma migração remota ou mudança de chave, faça e armazene um backup fora do repositório:
 
-O owner continua dependente da identidade de Access. `KORE_STORE_OWNER` aponta a um owner live atual; ele não cria uma identidade comercial nem consolida contas. Se a operação liberar múltiplos administradores, planeje uma migração transacional e verificada antes de trocar essa estratégia.
+```sh
+npx wrangler d1 export supplyflow --remote --output kore-backup.sql --config dist/server/wrangler.json
+```
+
+Proteja o arquivo, as chaves de criptografia e os objetos R2 com controles de acesso separados. Para recuperação, use uma cópia isolada do banco e das chaves, aplique o procedimento de restore aprovado para a conta Cloudflare, valide constraints e leituras e só então planeje a troca de tráfego. Este repositório não automatiza exportação, restore, backup de chaves nem cópia de R2.
+
+## Modelo e consistência
+
+Dinheiro usa centavos inteiros. Pedidos preservam itens e preços históricos; compatibilidade vem de `product_fitments`, sem aproximação textual. Estoque informado em `prices` não é estoque próprio. As mutações financeiras e reservas são persistidas no D1 com condições e locks para deduplicação; webhooks e conciliação consultam o provedor antes de confirmar pagamentos.
+
+`npm run check` cria um SQLite temporário e valida a aplicação das migrações e os cenários automatizados. Ainda é necessário validar D1 remoto, backups e recuperação antes de produção.

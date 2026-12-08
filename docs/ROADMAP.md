@@ -1,22 +1,24 @@
 # Roadmap
 
-Escopo desta entrega: Fase 0 e Fase 1 do MVP. As fases abaixo são planejamento, não funcionalidades ativadas.
+## Implementado no repositório
 
-| Fase | Complexidade | Dependências | Critério de aceite |
-|---|---|---|---|
-| 2 — e-commerce transacional | Alta | Decisão comercial de um provedor de pagamento; conta cliente e política de privacidade aprovadas; modelagem de pedidos com vários itens; estoque próprio confiável. | Conta e sessão revogável; carrinho; preço e estoque recalculados no servidor; reserva concorrente; pedido multi-item; Pix/cartão hospedado; webhooks assinados, idempotentes e conciliados; testes de replay e transição de estados. |
-| 3 — operação integrada | Alta | Contratos e credenciais Focus NFe/transportadoras; dados tributários aprovados por contabilidade; provedor financeiro escolhido. | NF-e associada a pedido multi-item em homologação; emissão duplicada impedida; acesso autorizado a XML/DANFE; entregas com histórico; conciliação baseada em eventos reais; logs sem dados pessoais sensíveis. |
-| 4 — evolução operacional | Média | Dados e uso real das fases anteriores; contratos de fornecedores; política comercial de promoções. | Importação autorizada de aplicações em lote; integração de fornecedor documentada; notificações, cupons ou relatórios avaliados e testados; sem dependência de scraping não autorizado. |
+- Gestão de fornecedores, catálogo, cotações/importação CSV/XLSX, vendas, produtos, OEM e compatibilidade cadastrada.
+- Loja pública com busca, filtros, catálogo, detalhes, galeria, conta do consumidor, carrinho e checkout.
+- Pedidos multi-item, reserva de estoque próprio e fluxo de confirmação de fornecedor.
+- Módulos de pagamento, webhooks, conciliação, estornos administrativos, financeiro, logística, notificações e Focus NFe.
+- RBAC administrativo, auditoria, privacidade do consumidor, hardening de senha, proteção de dados em repouso e rotina de manutenção.
 
-## Pendências imediatas para publicação da Fase 1
+Esses itens têm graus diferentes de teste. Código local não comprova integração externa nem aprovação comercial; veja [PROJECT_AUDIT.md](PROJECT_AUDIT.md) e [PRODUCTION_CHECKLIST.md](PRODUCTION_CHECKLIST.md).
 
-1. Configurar D1, hostnames, `KORE_STORE_OWNER`, Access e domínio conforme `DEPLOYMENT.md`.
-2. Criar/configurar o bucket R2 privado e confirmar o custo esperado. Sem bucket, o fluxo local funciona, mas upload em produção retorna configuração ausente.
-3. Configurar o número comercial E.164 em `KORE_WHATSAPP_PHONE`; validar o texto final de contato e a política de privacidade com a empresa.
-4. Cadastrar produtos reais, preços, estoque próprio, imagens e compatibilidades verificadas; confirmar o catálogo com a equipe.
-5. Para mais de um administrador, decidir e executar a migração do owner individual para identidade comercial compartilhada.
-6. Fazer homologação nos domínios e recursos remotos, validar os dados reais em desktop e celular e aprovar o texto de privacidade e as condições comerciais antes de publicar.
+## Próximas entregas
 
-## Automação de estoque de fornecedor
+| Prioridade | Trabalho | Critério de aceite |
+|---|---|---|
+| Bloqueio de lançamento | Configurar chaves, D1/R2, Access/MFA, hostnames e Cron; migrar registros pessoais existentes; confirmar backups e recuperação. | Checklist externo com responsáveis e evidência de ambiente de homologação. |
+| Alta | Homologar um provedor financeiro escolhido e todos os fluxos de notificação. | Compra sandbox, webhook duplicado/inválido, reconciliação, chargeback/estorno investigados e evidência do provedor. |
+| Alta | Homologar Focus NFe e operação fiscal. | Dados, CFOP/NCM/tributação e venda/pedido revisados pela contabilidade; testes em homologação autorizados. |
+| Alta | Completar QA browser/E2E e mobile. | Playwright ou navegador disponível; compra ponta a ponta em ambiente isolado e resoluções acordadas documentadas. |
+| Média | Definir reprocessamento operacional de e-mails falhos. | Procedimento e UX de nova tentativa que não retenham tokens em claro e documentem duplicidade residual do provedor. |
+| Média | Aprovar política comercial, conteúdo da loja, catálogo e política de privacidade. | Responsável da empresa valida preços, estoque, compatibilidade, frete, prazos, textos e retenção. |
 
-Agora: upload CSV/XLSX e associação de códigos/colunas memorizadas. A cada arquivo confirmado, a disponibilidade pública do mesmo dia se atualiza a partir da última cotação, mantendo separação de estoque próprio. Próximo passo opcional: integração inbound do WhatsApp Business Platform ou URL/API de fornecedor, após confirmar canal autorizado, conta, formato de arquivo, credenciais, custos e tratamento de erros. O catálogo, PDF ou mensagem livre não podem ser tratados como uma fonte estruturada sem esses dados.
+Não há integração automática de WhatsApp inbound, nem captura de catálogo PDF, nem conectores automáticos de fornecedores. Essas melhorias dependem de formato, contrato, permissão e dados de amostra.

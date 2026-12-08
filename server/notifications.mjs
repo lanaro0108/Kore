@@ -1,5 +1,17 @@
 import { maskEmail } from './security.mjs';
 
+const PRIVATE_PREVIEW = 'Conteúdo omitido por segurança e privacidade.';
+
+function sanitizeStoredText(value, maxLength = 180) {
+  return String(value ?? '')
+    .replace(/https?:\/\/\S+/gi, '[URL removida]')
+    .replace(/(?:\btoken|password|senha|secret|authorization|bearer|code|reset|verify)\s*[=:?&]\s*[^\s&]+/gi, '[credencial removida]')
+    .replace(/\b\d{3}[.\s-]?\d{3}[.\s-]?\d{3}[-.\s]?\d{2}\b/g, '[CPF removido]')
+    .replace(/[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}/gi, '[e-mail removido]')
+    .replace(/\b(?:\+?55\s*)?(?:\(?\d{2}\)?\s*)?9?\d{4}[-\s]?\d{4}\b/g, '[telefone removido]')
+    .slice(0, maxLength);
+}
+
 function escapeText(value) {
   return String(value ?? '').replace(/[<>]/g, '');
 }
@@ -79,16 +91,37 @@ export async function sendNotification(db, env, {
   const now = new Date().toISOString();
   const notifId = 'ntf-' + crypto.randomUUID();
   const dedupKey = idempotencyKey || `${owner}:${channel}:${template}:${referenceId}:${notifId}`;
+  const maskedRecipient = channel === 'email' ? maskEmail(recipient) : String(recipient).slice(-4).padStart(String(recipient).length, '*');
+  await db.prepare(
+    `INSERT INTO notifications (id, owner, channel, template, recipient, subject, body_preview, status, attempts, idempotency_key, error_message, reference_type, reference_id, created_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, 'pending', 0, ?, '', ?, ?, ?) ON CONFLICT (idempotency_key) DO NOTHING`,
+  ).bind(notifId, owner, channel, template, maskedRecipient, sanitizeStoredText(rendered.subject), PRIVATE_PREVIEW,
+    dedupKey, referenceType, referenceId, now).run();
 
-  const existing = idempotencyKey
-    ? await db.prepare('SELECT id, status FROM notifications WHERE idempotency_key = ?').bind(dedupKey).first()
-    : null;
-  if (existing) return { ok: true, id: existing.id, deduplicated: true, status: existing.status };
+  const row = await db.prepare('SELECT id, status, attempts, processing_until, next_attempt_at FROM notifications WHERE idempotency_key = ?')
+    .bind(dedupKey).first();
+  if (!row) return { ok: false, status: 'failed' };
+  if (['sent', 'skipped_sandbox'].includes(row.status) || Number(row.attempts) >= 3) {
+    return { ok: row.status !== 'failed', id: row.id, deduplicated: true, status: row.status };
+  }
+  if ((row.processing_until && row.processing_until > now) || (row.next_attempt_at && row.next_attempt_at > now)) {
+    return { ok: true, id: row.id, deduplicated: true, status: 'pending' };
+  }
+
+  const claimToken = crypto.randomUUID();
+  const processingUntil = new Date(Date.now() + 60_000).toISOString();
+  const claim = await db.prepare(
+    `UPDATE notifications SET processing_token = ?, processing_until = ?
+     WHERE id = ? AND status IN ('pending', 'failed') AND attempts < 3
+       AND (processing_until IS NULL OR processing_until <= ?)
+       AND (next_attempt_at IS NULL OR next_attempt_at <= ?)`,
+  ).bind(claimToken, processingUntil, row.id, now, now).run();
+  if (!claim.meta.changes) return { ok: true, id: row.id, deduplicated: true, status: 'pending' };
 
   let status = 'skipped_sandbox';
   let errorMessage = '';
   let sentAt = null;
-  const attempts = 1;
+  let nextAttemptAt = null;
   const config = notificationConfigured(env);
 
   if (!isDemo && channel === 'email' && config.configured && env.KORE_ENV !== 'test') {
@@ -132,31 +165,18 @@ export async function sendNotification(db, env, {
       }
     } catch (error) {
       status = 'failed';
-      errorMessage = String(error.message || 'Falha no envio').slice(0, 240);
+      // Provider exceptions can contain request URLs, addresses, or response data.
+      // Keep only an operational marker; never persist the exception text.
+      errorMessage = 'Falha no envio pelo provedor de e-mail.';
     }
   }
 
-  const maskedRecipient = channel === 'email' ? maskEmail(recipient) : String(recipient).slice(-4).padStart(String(recipient).length, '*');
+  const attempts = Number(row.attempts) + (status === 'sent' || status === 'failed' ? 1 : 0);
+  if (status === 'failed' && attempts < 3) nextAttemptAt = new Date(Date.now() + 60_000 * (2 ** (attempts - 1))).toISOString();
   await db.prepare(
-    `INSERT INTO notifications (id, owner, channel, template, recipient, subject, body_preview, status, attempts, idempotency_key, error_message, reference_type, reference_id, created_at, sent_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT (idempotency_key) DO NOTHING`,
-  ).bind(
-    notifId,
-    owner,
-    channel,
-    template,
-    maskedRecipient,
-    rendered.subject.slice(0, 180),
-    rendered.text.slice(0, 500),
-    status,
-    attempts,
-    dedupKey,
-    errorMessage,
-    referenceType,
-    referenceId,
-    now,
-    sentAt,
-  ).run();
+    `UPDATE notifications SET status = ?, attempts = ?, error_message = ?, sent_at = ?, next_attempt_at = ?, processing_token = NULL, processing_until = NULL
+     WHERE id = ? AND processing_token = ?`,
+  ).bind(status, attempts, errorMessage, sentAt, nextAttemptAt, row.id, claimToken).run();
 
-  return { ok: status !== 'failed', id: notifId, status };
+  return { ok: status !== 'failed', id: row.id, status, attempts, retryAfter: nextAttemptAt };
 }

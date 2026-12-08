@@ -1,27 +1,27 @@
-# Privacidade — minuta técnica para validação
+# Privacidade e dados pessoais
 
-Este documento descreve o que o código da Fase 1 faz; não é parecer jurídico nem certificação de conformidade com a LGPD. O responsável da empresa e a assessoria jurídica devem validar finalidades, bases legais, retenção, contato do controlador e texto definitivo antes de abrir a loja.
+Este inventário descreve comportamentos do sistema. A empresa deve validar finalidade, base legal, prazos, avisos e solicitações com seu responsável jurídico/privacidade e contabilidade. Não declara conformidade legal.
 
-## Dados e finalidades observados
+## Dados tratados
 
-| Dados | Onde | Finalidade técnica | Acesso |
-|---|---|---|---|
-| Nome, SKU, categoria, marca, códigos, descrição, preço e compatibilidade de produtos | D1 | Administrar e publicar catálogo | Admin autorizado; campos comerciais selecionados são públicos quando publicados |
-| Estoque próprio e histórico de fornecedor/preço de compra | D1 | Operar o painel e calcular disponibilidade cautelosa | Admin; contagem de fornecedor e custo não saem na API pública |
-| Imagem raster do produto | R2 privado (produção) ou `.local` (dev) | Exibir produto publicado | Worker serve somente imagem vinculada a produto publicado; admin pode enviar/remover |
-| Dados de fornecedor, cliente de vendas antigas, vendas e rascunhos fiscais | D1 | Preservar a gestão já existente | Admin Access; NF-e existente pode conter dados pessoais e fiscais |
-| Endereço IP e dados técnicos de requisição | Infraestrutura Cloudflare | Entrega, segurança e logs da infraestrutura | Conforme configurações e prazos da conta Cloudflare |
-| Texto de orçamento enviado por WhatsApp | Aplicativo/plataforma WhatsApp depois da decisão do visitante de enviar | Solicitar orçamento de um produto | KORE e Meta, sujeitos aos termos e configurações desses serviços |
+| Dados | Finalidade | Persistência e controle |
+|---|---|---|
+| Nome, e-mail, senha, CPF, telefone e consentimentos | Conta, autenticação, pedido, contato e preferências. | Senha derivada com PBKDF2; nome/CPF/telefone protegidos por AES-GCM. E-mail permanece em claro para busca/login e comunicação. |
+| Endereço, CEP e destinatário | Frete, faturamento e entrega. | Campos de endereço protegidos por AES-GCM. A cotação usa o CEP em memória para consultar a transportadora configurada. |
+| Snapshot de pedido, nome/CPF/telefone/endereço | Execução, entrega, suporte e documentos fiscais. | Campos sensíveis protegidos por AES-GCM. E-mail de pedido permanece em claro. Valores e itens guardados para histórico comercial. |
+| Rascunhos fiscais | Preparar nota fiscal. | Rascunho protegido por AES-GCM. A Focus NFe recebe os campos necessários quando uma pessoa autorizada solicita a ação. |
+| Tokens de sessão e recuperação | Login e operação de conta. | Sessões guardam hash do token e podem ser revogadas. Tokens de confirmação/recuperação são guardados como hash e expiram. URLs novas usam fragmento, removido do histórico do navegador na abertura. |
+| Comunicação transacional | Atualização de conta, pagamento e pedido. | Destinatário mascarado; prévia constante sem corpo; falhas genéricas. E-mail é enviado com conteúdo transitório em memória. |
+| Atividade do administrador | Segurança e investigação operacional. | RBAC, auditoria e logs limitados; não gravar tokens nem conteúdo pessoal em logs. |
 
-O site não cria conta de consumidor, não solicita CPF/endereço para navegar, não mantém carrinho persistente e não recebe cartão ou pagamento nesta fase. A URL do WhatsApp inclui somente nome do produto, SKU e quantidade. A empresa deve validar se quer receber esse texto e qual número comercial usar.
+## Controles e limites
 
-## Retenção e solicitações
+- A chave AES-GCM está fora do D1. Faça backup da chave em cofre separado e teste recuperação. Backup do banco sem chave não permite ler campos protegidos.
+- `customers.email`, `orders.customer_email`, dados operacionais de entrega e certos identificadores comerciais permanecem visíveis no banco; limite o acesso ao D1 e aos backups.
+- O sistema não define prazos universais de retenção nem decide quando documentos fiscais/contábeis podem ser excluídos. A empresa deve aprovar esses prazos.
+- O endpoint de exportação do consumidor retorna perfil, endereços, consentimentos e resumo dos pedidos. O fluxo de anonimização remove o acesso e endereços da conta e substitui dados de login; snapshots históricos e retenções legais/contábeis precisam de análise antes de qualquer alteração adicional.
+- Pedidos de acesso, correção, exclusão ou oposição devem ser registrados por canal de suporte da empresa e avaliados pelo responsável apropriado.
 
-Não existe ainda política automática de retenção/exclusão para dados fiscais e de vendas, exportação de dados ou fluxo de solicitação LGPD no painel. Não apague registros fiscais/financeiros sem validação contábil/legal. A empresa deve definir canal de titular, prazo interno de resposta, retenção e exceções antes da publicação.
+## Incidente
 
-## Validação pendente
-
-- Identificar formalmente controlador, contato de privacidade e canal de solicitações.
-- Validar texto jurídico, finalidade/base legal e compartilhamentos com Cloudflare, Meta/WhatsApp e Focus NFe.
-- Definir retenção de logs, documentos fiscais e cadastros operacionais sem contrariar obrigações legais.
-- Validar a política pública em `/politica-de-privacidade`. O texto atual é uma minuta que avisa sobre esses pontos pendentes.
+Preserve evidências sem copiar dados pessoais desnecessários, restrinja credenciais afetadas, valide escopo e backups e envolva responsáveis técnico, jurídico e de privacidade. O procedimento está em [INCIDENT_RESPONSE.md](INCIDENT_RESPONSE.md).

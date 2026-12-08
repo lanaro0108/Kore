@@ -28,7 +28,7 @@ function asset(body, type) {
 
 const adminApis = new Set([
   '/api/workspace', '/api/history', '/api/invoices', '/api/imports', '/api/product-image',
-  '/api/orders', '/api/finance', '/api/shipments', '/api/org',
+  '/api/orders', '/api/finance', '/api/shipments', '/api/org', '/api/privacy/protect-data',
 ]);
 
 export function isAdminRoute(pathname) {
@@ -152,6 +152,17 @@ export default {
     try {
       await expireStaleReservations(env.DB, env.KORE_STORE_OWNER);
       await reconcilePayments(env.DB, env, env.KORE_STORE_OWNER);
+      const now = new Date().toISOString();
+      await env.DB.prepare(
+        `DELETE FROM customer_sessions WHERE id IN (
+          SELECT id FROM customer_sessions WHERE expires_at <= ? OR revoked_at IS NOT NULL LIMIT 200
+        )`,
+      ).bind(now).run();
+      await env.DB.prepare(
+        `DELETE FROM customer_tokens WHERE id IN (
+          SELECT id FROM customer_tokens WHERE expires_at <= ? OR used_at IS NOT NULL LIMIT 200
+        )`,
+      ).bind(now).run();
     } catch (error) {
       console.error('KORE scheduled maintenance', error.name);
     }

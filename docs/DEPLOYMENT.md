@@ -1,83 +1,79 @@
-# Implantação da loja KORE
+# Implantação Cloudflare — guia para homologação
 
-Este procedimento publica a Fase 1 em Cloudflare Workers, usando D1 para os dados e, opcionalmente, R2 para imagens. Ele não cria recursos na conta nem executa publicação. Faça a primeira implantação em um ambiente de homologação.
+Este guia descreve a ordem de trabalho; os comandos de conta abaixo **não foram executados**. Faça a primeira implantação em recursos e dados de homologação. Não aponte hostnames comerciais nem credenciais de produção antes das aprovações.
 
-## 1. Preparar Cloudflare
+## 1. Domínio, Cloudflare e Worker
 
-1. Crie ou escolha um banco D1 e anote o UUID. O banco de produção precisa ser o mesmo banco cuja área administrativa será usada para cadastrar os produtos.
-2. Escolha dois hostnames HTTPS no mesmo Worker: um público para a loja (por exemplo, `loja.exemplo.com`) e outro para o painel (por exemplo, `admin.exemplo.com`). Configure `KORE_STORE_HOST` e `KORE_ADMIN_HOST` com os hostnames exatos, sem protocolo ou caminho.
-3. Configure Cloudflare Access para proteger o hostname administrativo e permita somente as pessoas autorizadas, com MFA. O hostname público da loja não deve exigir login. Ambos devem ser encaminhados ao Worker correto.
-4. Crie um bucket R2 privado se quiser habilitar imagens. Não habilite acesso público direto ao bucket.
+1. Confirme domínio, DNS e certificado TLS da conta Cloudflare.
+2. Autentique Wrangler na conta destino: `npx wrangler login`. Wrangler não é dependência fixada neste repositório; use uma versão aprovada pela equipe antes de operar a conta.
+3. Crie o D1 de homologação: `npx wrangler d1 create supplyflow-staging`. Guarde o UUID retornado em local protegido.
+4. Se houver upload de imagens, crie um bucket privado: `npx wrangler r2 bucket create kore-product-images-staging`. R2 é opcional; sem ele o upload de imagens não fica disponível no Worker remoto.
+5. Escolha dois hostnames HTTPS: público para loja e restrito para painel. Aponte ambos ao Worker pelo painel Cloudflare ou configure rotas aprovadas.
 
-## 2. Construir o Worker de produção
+## 2. Cloudflare Access e MFA
 
-Instale as dependências e gere a configuração de produção com o mesmo ID/nome de D1 que será usado na migração:
+6. Crie uma aplicação Access somente para o hostname administrativo. Restrinja a política a usuários/grupos da empresa e exija MFA. O hostname da loja deve permanecer público. Confirme que o painel e todas as rotas administrativas passam pelo hostname Access.
+7. Se a plataforma não fornecer identidade pelo contexto Worker, configure `KORE_ACCESS_ISSUER` e `KORE_ACCESS_AUDIENCE` com o issuer oficial e audience tag da aplicação. Não configure apenas um dos dois.
+8. Não aceite headers internos de identidade em um hostname público. O adaptador `server/cloudflare.mjs` valida a assertion ou o contexto Access.
 
-```sh
+## 3. Build comercial, D1, R2 e Cron
+
+No PowerShell, defina somente identificadores de build e gere o Worker comercial:
+
+```powershell
+$env:KORE_PUBLIC_DEMO = '0'
+$env:KORE_D1_DATABASE_ID = 'UUID-DO-D1-STAGING'
+$env:KORE_D1_DATABASE_NAME = 'supplyflow-staging'
+$env:KORE_WORKER_NAME = 'kore-supplyflow-staging'
+$env:KORE_IMAGES_BUCKET = 'kore-product-images-staging'
+$env:KORE_RECONCILIATION_CRON = '*/15 * * * *'
 npm ci
-```
-
-No Bash, ajuste os valores para o ambiente de homologação antes do build:
-
-```bash
-export KORE_PUBLIC_DEMO=0
-export KORE_D1_DATABASE_ID='UUID-DO-D1'
-export KORE_D1_DATABASE_NAME='supplyflow'
-export KORE_WORKER_NAME='kore-supplyflow'
-export KORE_IMAGES_BUCKET='kore-product-images'
 npm run build
 ```
 
-Crie o bucket no painel Cloudflare ou com `npx wrangler r2 bucket create kore-product-images`, defina `KORE_IMAGES_BUCKET` com o nome exato e rode o build novamente. O arquivo `dist/server/wrangler.json` deve conter o binding `PRODUCT_IMAGES` para esse bucket. Para um ambiente sem fotos, omita `KORE_IMAGES_BUCKET`.
+Confira `dist/server/wrangler.json`: `main` deve ser `cloudflare.js`, o UUID e nome devem ser do ambiente correto, D1 deve usar `DB`, R2 deve usar `PRODUCT_IMAGES` se habilitado, e `triggers.crons` deve conter a expressão esperada. O build comercial também define `limits.cpu_ms=1000`. Verifique no plano Workers se o limite é compatível.
 
-Confira `dist/server/wrangler.json` antes de continuar: `main` deve ser `cloudflare.js`, o nome deve identificar o Worker pretendido, o UUID D1 deve ser o correto e o binding R2 deve aparecer se imagens foram habilitadas. Não migre nem publique com o UUID zerado de configuração local.
+## 4. Backup e migrações
 
-## 3. Aplicar as migrações
+9. Antes de migrar, exporte o banco remoto e guarde-o fora do Git, com controle de acesso:
 
-Com Wrangler autenticado na conta pretendida, aplique as migrações no banco remoto:
-
-```sh
-npx wrangler d1 export supplyflow --remote --output kore-backup.sql --config dist/server/wrangler.json
-npx wrangler d1 migrations apply supplyflow --remote --config dist/server/wrangler.json
+```powershell
+npx wrangler d1 export supplyflow-staging --remote --output kore-staging-backup.sql --config dist/server/wrangler.json
+npx wrangler d1 migrations apply supplyflow-staging --remote --config dist/server/wrangler.json
 ```
 
-Guarde a exportação em local protegido e fora do Git. Use o mesmo nome de banco definido em `KORE_D1_DATABASE_NAME`. Faça backup conforme a política da empresa e confira que as migrações `0000`–`0004` foram aplicadas ao banco certo. As migrações da loja são aditivas; os produtos existentes começam como rascunho e não aparecem na loja até serem publicados no painel.
+10. Mantenha o backup e faça backup separado dos objetos R2. Configure o procedimento de restauração da conta e teste em um recurso isolado.
 
-## 4. Configurar variáveis do Worker
+## 5. Chave de dados e secrets
 
-Configure em **Settings → Variables and Secrets** do Worker:
+11. Gere uma chave de 32 bytes com gerador criptográfico seguro, por exemplo `node -e "console.log(require('node:crypto').randomBytes(32).toString('base64'))"`. Faça isso em ambiente seguro e não cole o resultado em chat, Git ou log de CI. Guarde cópia no cofre de segredos da empresa.
+12. Em Worker → **Settings → Variables and Secrets**, crie variável `KORE_DATA_ACTIVE_KEY_ID=key-staging-1` e secret `KORE_DATA_KEYS` com JSON no formato `{"key-staging-1":"<chave-base64-gerada>"}`. O valor de exemplo não é uma chave válida. Configure as mesmas chaves durante toda a migração e faça backup separado.
+13. Configure `KORE_ENV=production` apenas no ambiente que realmente deve aplicar proteções de produção. Configure também os secrets do provedor escolhido, webhook, Focus e e-mail quando aplicável. Não reutilize credenciais de produção em homologação.
 
-| Variável | Valor |
-|---|---|
-| `KORE_STORE_HOST` | Host público exato, como `loja.exemplo.com` |
-| `KORE_ADMIN_HOST` | Host administrativo exato, como `admin.exemplo.com` |
-| `KORE_STORE_ORIGIN` | URL canônica HTTPS da loja, sem `/` no final, como `https://loja.exemplo.com` |
-| `KORE_STORE_INDEX` | `0` ou ausente em homologação. Use `1` somente no domínio público de produção depois da aprovação. |
-| `KORE_STORE_OWNER` | String JSON copiada da propriedade `storeOwner` da resposta privada `GET /api/workspace?mode=live` no painel do owner live escolhido |
-| `KORE_WHATSAPP_PHONE` | Número comercial internacional, com DDI e DDD; pode incluir `+` e separadores |
+## 6. Runtime e integrações
 
-`KORE_STORE_OWNER` aponta a loja para um workspace live existente; não consolida owners nem move dados. Confirme pelo painel e pela equipe que escolheu o workspace correto. Se cada administrador Access tiver uma identidade diferente, os workspaces atuais continuarão separados; antes de escrita por várias contas, defina uma identidade comercial compartilhada e planeje a migração.
+14. Configure as variáveis e secrets listados em [ENVIRONMENT.md](ENVIRONMENT.md): `KORE_STORE_OWNER`, `KORE_STORE_ORIGIN`, `KORE_STORE_HOST`, `KORE_ADMIN_HOST`, flags de indexação, contato, provedor e credenciais.
+15. Configure Mercado Pago **ou** Asaas, e cadastre webhook para `https://<loja>/api/webhooks/payments/mercadopago` ou `/api/webhooks/payments/asaas`. Use secrets de teste, valide assinatura, referências duplicadas e chamadas autenticadas antes de ativar produção.
+16. Configure remetente de e-mail e SPF, DKIM e DMARC no domínio. Use Resend ou MailChannels e faça envio de teste para destinatário controlado.
+17. Configure Melhor Envio apenas após verificar conta, token, CEP de origem, peso e dimensões dos produtos. Sem dados dimensionais, a cotação é manual. Defina frete fixo ou retirada somente com aprovação comercial.
+18. Configure Focus NFe em homologação com emissor, inscrição estadual, certificado, token e parâmetros tributários aprovados pela contabilidade. Não configure token de produção até aprovação expressa.
+19. Configure `KORE_STORE_INDEX=0` durante homologação; deixe a indexação bloqueada.
 
-Mantenha os segredos já usados pela NF-e apenas como secrets do Worker. Esta fase não precisa de segredo para enviar uma mensagem WhatsApp: o botão abre `wa.me` e a pessoa confirma o envio no próprio aplicativo.
+## 7. Backfill, homologação e aprovação
 
-## 5. Publicar e validar
+20. Entre no painel de homologação e execute o endpoint de migração descrito em [DATABASE.md](DATABASE.md) até todos os lotes retornarem zero. Verifique leituras e criptografia com dados de teste. Se perder a chave, pare; não crie outra chave com o mesmo ID.
+21. Confirme no Cloudflare que o Cron Trigger está ativo e no horário UTC esperado. Ele deve executar a cada quinze minutos por padrão; não há job financeiro no Worker de demonstração.
+22. Execute `npm run check`, `npm run diagnose` e os cenários da [PRODUCTION_CHECKLIST.md](PRODUCTION_CHECKLIST.md). Faça testes browser/end-to-end em ferramenta disponível. Valide alertas e restauração.
+23. Cadastre apenas catálogo comercial verificado, preço, estoque próprio, peso/dimensões, aplicações e textos aprovados.
+24. Obtenha aprovação escrita da empresa para pagamento, frete, privacidade, conteúdo, operação fiscal e critérios comerciais. A contabilidade aprova os parâmetros fiscais.
+25. Prepare a build e D1 de produção em separado, configure chaves/secrets exclusivos, backup, políticas Access/MFA, Cron e hostnames; aplique migrações e faça backfill antes de abrir tráfego. Habilite indexação e métodos reais somente após o aceite e novo checklist.
 
-Depois de confirmar hostnames, D1, Access, owner, variáveis e bucket, publique:
-
-```sh
-npx wrangler deploy --config dist/server/wrangler.json
-```
-
-Verifique em janela anônima que a loja pública abre sem login, que `/api/store/catalog` e um produto publicado respondem corretamente, e que um produto em rascunho retorna 404. No host administrativo, teste o login Access, cadastre um produto de homologação, publique-o, confira imagem e compatibilidade e depois remova os dados de teste conforme o procedimento da empresa. O painel e as APIs administrativas devem retornar erro sem identidade Access. Em homologação, confira o bloqueio de indexação no `robots.txt` e a resposta 404 do sitemap. Após aprovar a produção e ativar `KORE_STORE_INDEX=1`, confira que o sitemap lista somente produtos publicados no domínio canônico. Se uma versão anterior com imagens em cache foi implantada, limpe o cache de URLs `/api/store/images/` no Cloudflare. Confirme as duas políticas antes de direcionar tráfego comercial.
+O deploy, criação de recursos, credenciais e publicação dependem de acesso externo à conta Cloudflare e aos provedores; nada disso foi executado nesta entrega. Comando de deploy, após aprovação e conferência manual do artefato: `npx wrangler deploy --config dist/server/wrangler.json`.
 
 ## Desenvolvimento local
 
-`npm run dev` gera o build local e abre a loja em `http://127.0.0.1:4173/` e o painel em `/admin`. Usa SQLite e arquivos de imagem em `.local/`, separados de D1/R2. Para testar sem tocar no SQLite atual, use `npm run dev -- --state-dir /caminho/isolado`. Para mostrar o botão de WhatsApp localmente, defina `KORE_WHATSAPP_PHONE` antes de iniciar o servidor.
+`npm run dev` gera o build local, inicia SQLite em `.local/supplyflow.sqlite` e salva imagens/chave local em `.local/`. Não conecta ao D1 ou R2 real. Use `npm run dev -- --state-dir .local/smoke` para um estado isolado.
 
-## Voltar atrás
+## Reversão
 
-O deploy de Worker pode ser revertido para uma versão anterior no painel Cloudflare. A migração D1 não deve ser revertida por remoção manual de colunas/tabelas: faça backup e planeje uma migração corretiva. Os novos campos não são necessários para ler os registros antigos, mas a versão da loja depende das migrações `0003` e `0004`. Ao restaurar uma versão, verifique o acesso às fotos correspondentes no R2.
-
-## GPT Sites
-
-`.openai/hosting.json` identifica o projeto Sites e seu binding D1. O manifesto declara `r2: null`. Para validar publicação no Sites é necessário acesso ao projeto, ao ambiente de homologação e aos bindings efetivos. Os comandos Wrangler acima se referem ao caminho Cloudflare Workers e não alteram a publicação do Sites.
+Worker pode ser revertido para versão anterior pelo painel, após validar compatibilidade com esquema atual. Não remova colunas/tabelas aplicadas. D1 exige restore ou migração corretiva; chave antiga deve permanecer disponível enquanto existirem dados associados. Restaure D1, chaves e objetos R2 em conjunto e teste em isolamento.

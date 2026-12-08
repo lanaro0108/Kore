@@ -2,13 +2,14 @@ import { today } from './dates.mjs';
 import { id, InputError, str } from './input.mjs';
 import {
   buildCookie, checkRateLimit, clientIpHash, hashPassword, normalizeCep, normalizeCpf,
-  normalizeEmail, normalizePhone, parseCookies, randomToken, readJsonBody, sha256Hex,
+  normalizeEmail, normalizePhone, parseCookies, passwordNeedsUpgrade, randomToken, readJsonBody, sha256Hex,
   timingSafeEqual, verifyPassword, verifySameOrigin,
 } from './security.mjs';
 import { expireStaleReservations, releaseOrderReservations, reserveOwnStockForOrder } from './stock.mjs';
 import { quoteShipping } from './logistics.mjs';
 import { createPaymentCharge, paymentConfig } from './payments.mjs';
 import { sendNotification } from './notifications.mjs';
+import { protectSensitive, protectSensitiveJson, revealSensitive, revealSensitiveJson } from './data-protection.mjs';
 
 const SESSION_COOKIE = 'kore_customer_session';
 const CART_COOKIE = 'kore_cart';
@@ -31,7 +32,7 @@ function formatBrl(cents) {
   return 'R$ ' + (Number(cents || 0) / 100).toFixed(2).replace('.', ',');
 }
 
-export async function getCustomerSession(request, db, owner) {
+export async function getCustomerSession(request, db, env, owner) {
   const cookies = parseCookies(request);
   const rawToken = cookies[SESSION_COOKIE];
   if (!rawToken || rawToken.length < 32) return null;
@@ -46,6 +47,9 @@ export async function getCustomerSession(request, db, owner) {
      WHERE s.owner = ? AND s.token_hash = ? AND s.revoked_at IS NULL AND s.expires_at > ? AND c.status = 'active'`,
   ).bind(owner, tokenHash, now).first();
   if (!row) return null;
+  row.name = await revealSensitive(env, 'customer:' + owner + ':' + row.customerId + ':name', row.name);
+  row.cpf = await revealSensitive(env, 'customer:' + owner + ':' + row.customerId + ':cpf', row.cpf);
+  row.phone = await revealSensitive(env, 'customer:' + owner + ':' + row.customerId + ':phone', row.phone);
   await db.prepare('UPDATE customer_sessions SET last_seen_at = ? WHERE id = ?').bind(now, row.sessionId).run();
   return row;
 }
@@ -283,9 +287,14 @@ export async function handleStoreCustomerApi(request, env, owner, { demo = false
   const path = url.pathname;
   const secureCookie = isHttpsRequest(request, env);
 
+  if (path === '/api/store/payment-methods' && request.method === 'GET') {
+    const { configured, supportedMethods } = paymentConfig(env, demo);
+    return Response.json({ configured, supportedMethods }, { headers: privateHeaders });
+  }
+
   // ---- AUTH ----
   if (path === '/api/store/auth/me' && request.method === 'GET') {
-    const session = await getCustomerSession(request, db, owner);
+    const session = await getCustomerSession(request, db, env, owner);
     if (!session) return Response.json({ customer: null }, { headers: privateHeaders });
     return Response.json({
       customer: {
@@ -325,12 +334,15 @@ export async function handleStoreCustomerApi(request, env, owner, { demo = false
     const verifyTokenRaw = randomToken(32);
     const verifyTokenHash = await sha256Hex(verifyTokenRaw);
     const verifyExpires = new Date(Date.now() + 24 * 60 * 60 * 1000).toISOString();
+    const protectedName = await protectSensitive(env, 'customer:' + owner + ':' + customerId + ':name', name);
+    const protectedCpf = await protectSensitive(env, 'customer:' + owner + ':' + customerId + ':cpf', cpf);
+    const protectedPhone = await protectSensitive(env, 'customer:' + owner + ':' + customerId + ':phone', phone);
 
     await db.batch([
       db.prepare(
         `INSERT INTO customers (owner, id, name, email, email_verified, cpf, phone, password_hash, password_salt, status, marketing_consent, whatsapp_consent, privacy_accepted_at, created_at, updated_at)
          VALUES (?, ?, ?, ?, 0, ?, ?, ?, ?, 'active', ?, ?, ?, ?, ?)`,
-      ).bind(owner, customerId, name, email, cpf, phone, hash, salt, marketing, whatsapp, now, now, now),
+      ).bind(owner, customerId, protectedName, email, protectedCpf, protectedPhone, hash, salt, marketing, whatsapp, now, now, now),
       db.prepare(
         `INSERT INTO customer_consents (id, owner, customer_id, consent_type, granted, policy_version, ip_hash, created_at)
          VALUES (?, ?, ?, 'privacy_policy', 1, '2.0', ?, ?)`,
@@ -350,7 +362,7 @@ export async function handleStoreCustomerApi(request, env, owner, { demo = false
       owner,
       template: 'welcome',
       recipient: email,
-      data: { name, verifyUrl: `${origin}/conta?verify=${verifyTokenRaw}` },
+      data: { name, verifyUrl: `${origin}/conta#verify=${verifyTokenRaw}` },
       referenceType: 'customer',
       referenceId: customerId,
       isDemo: demo,
@@ -371,7 +383,7 @@ export async function handleStoreCustomerApi(request, env, owner, { demo = false
     const ipHash = await clientIpHash(request);
     const body = await readJsonBody(request, 8192);
     const email = normalizeEmail(body.email);
-    await checkRateLimit(db, `auth_login:${owner}:${ipHash}:${email}`, 10, 300);
+    await checkRateLimit(db, `auth_login:${owner}:${ipHash}:${await sha256Hex(email)}`, 10, 300);
 
     const customer = await db.prepare(
       `SELECT id, name, email, email_verified AS emailVerified, cpf, phone, password_hash AS passwordHash, password_salt AS passwordSalt, status
@@ -381,6 +393,16 @@ export async function handleStoreCustomerApi(request, env, owner, { demo = false
     if (!customer || customer.status !== 'active' || !(await verifyPassword(body.password, customer.passwordHash, customer.passwordSalt))) {
       throw new InputError('E-mail ou senha inválidos.', 401);
     }
+
+    if (passwordNeedsUpgrade(customer.passwordSalt)) {
+      const upgraded = await hashPassword(body.password);
+      await db.prepare('UPDATE customers SET password_hash = ?, password_salt = ?, updated_at = ? WHERE owner = ? AND id = ?')
+        .bind(upgraded.hash, upgraded.salt, new Date().toISOString(), owner, customer.id).run();
+    }
+
+    customer.name = await revealSensitive(env, 'customer:' + owner + ':' + customer.id + ':name', customer.name);
+    customer.cpf = await revealSensitive(env, 'customer:' + owner + ':' + customer.id + ':cpf', customer.cpf);
+    customer.phone = await revealSensitive(env, 'customer:' + owner + ':' + customer.id + ':phone', customer.phone);
 
     const ses = await createSessionForCustomer(request, db, env, owner, customer.id);
     const clearCartCookie = await mergeGuestCartOnLogin(request, db, owner, customer.id);
@@ -401,7 +423,7 @@ export async function handleStoreCustomerApi(request, env, owner, { demo = false
 
   if (path === '/api/store/auth/logout' && request.method === 'POST') {
     verifySameOrigin(request);
-    const session = await getCustomerSession(request, db, owner);
+    const session = await getCustomerSession(request, db, env, owner);
     if (session) {
       requireCsrf(request, session);
       await db.prepare('UPDATE customer_sessions SET revoked_at = ? WHERE id = ?').bind(new Date().toISOString(), session.sessionId).run();
@@ -431,7 +453,7 @@ export async function handleStoreCustomerApi(request, env, owner, { demo = false
         owner,
         template: 'reset_password',
         recipient: customer.email,
-        data: { name: customer.name, resetUrl: `${origin}/conta?reset=${rawTok}` },
+        data: { name: customer.name, resetUrl: `${origin}/conta#reset=${rawTok}` },
         referenceType: 'customer',
         referenceId: customer.id,
         isDemo: demo,
@@ -446,6 +468,7 @@ export async function handleStoreCustomerApi(request, env, owner, { demo = false
     const rawToken = str(body.token, 'token de recuperação', 128, true);
     const tokHash = await sha256Hex(rawToken);
     const now = new Date().toISOString();
+    const tokenClaim = `${now}:${crypto.randomUUID()}`;
     const row = await db.prepare(
       `SELECT id, customer_id AS customerId FROM customer_tokens
        WHERE owner = ? AND purpose = 'reset_password' AND token_hash = ? AND used_at IS NULL AND expires_at > ?`,
@@ -453,13 +476,20 @@ export async function handleStoreCustomerApi(request, env, owner, { demo = false
     if (!row) throw new InputError('Link de recuperação inválido ou expirado.', 400);
 
     const { hash, salt } = await hashPassword(body.password);
-    await db.batch([
-      db.prepare(`UPDATE customer_tokens SET used_at = ? WHERE id = ? AND used_at IS NULL`).bind(now, row.id),
-      db.prepare(`UPDATE customers SET password_hash = ?, password_salt = ?, updated_at = ? WHERE owner = ? AND id = ?`)
-        .bind(hash, salt, now, owner, row.customerId),
-      db.prepare(`UPDATE customer_sessions SET revoked_at = ? WHERE owner = ? AND customer_id = ? AND revoked_at IS NULL`)
-        .bind(now, owner, row.customerId),
+    const consumed = await db.batch([
+      db.prepare(`UPDATE customer_tokens SET used_at = ? WHERE id = ? AND owner = ? AND purpose = 'reset_password' AND token_hash = ? AND used_at IS NULL AND expires_at > ?`)
+        .bind(tokenClaim, row.id, owner, tokHash, now),
+      db.prepare(`UPDATE customers SET password_hash = ?, password_salt = ?, updated_at = ? WHERE owner = ? AND id = ?
+        AND EXISTS (SELECT 1 FROM customer_tokens WHERE id = ? AND owner = ? AND customer_id = ? AND used_at = ?)`)
+        .bind(hash, salt, now, owner, row.customerId, row.id, owner, row.customerId, tokenClaim),
+      db.prepare(`UPDATE customer_tokens SET used_at = ? WHERE owner = ? AND customer_id = ? AND purpose = 'reset_password' AND used_at IS NULL
+        AND EXISTS (SELECT 1 FROM customer_tokens WHERE id = ? AND owner = ? AND customer_id = ? AND used_at = ?)`)
+        .bind(now, owner, row.customerId, row.id, owner, row.customerId, tokenClaim),
+      db.prepare(`UPDATE customer_sessions SET revoked_at = ? WHERE owner = ? AND customer_id = ? AND revoked_at IS NULL
+        AND EXISTS (SELECT 1 FROM customer_tokens WHERE id = ? AND owner = ? AND customer_id = ? AND used_at = ?)`)
+        .bind(now, owner, row.customerId, row.id, owner, row.customerId, tokenClaim),
     ]);
+    if (!consumed[1].meta.changes) throw new InputError('Link de recuperação inválido ou expirado.', 400);
     return Response.json({ ok: true }, { headers: privateHeaders });
   }
 
@@ -469,21 +499,26 @@ export async function handleStoreCustomerApi(request, env, owner, { demo = false
     const rawToken = str(body.token, 'token de verificação', 128, true);
     const tokHash = await sha256Hex(rawToken);
     const now = new Date().toISOString();
+    const tokenClaim = `${now}:${crypto.randomUUID()}`;
     const row = await db.prepare(
       `SELECT id, customer_id AS customerId FROM customer_tokens
        WHERE owner = ? AND purpose = 'verify_email' AND token_hash = ? AND used_at IS NULL AND expires_at > ?`,
     ).bind(owner, tokHash, now).first();
     if (!row) throw new InputError('Link de verificação inválido ou expirado.', 400);
-    await db.batch([
-      db.prepare(`UPDATE customer_tokens SET used_at = ? WHERE id = ? AND used_at IS NULL`).bind(now, row.id),
-      db.prepare(`UPDATE customers SET email_verified = 1, updated_at = ? WHERE owner = ? AND id = ?`).bind(now, owner, row.customerId),
+    const consumed = await db.batch([
+      db.prepare(`UPDATE customer_tokens SET used_at = ? WHERE id = ? AND owner = ? AND purpose = 'verify_email' AND token_hash = ? AND used_at IS NULL AND expires_at > ?`)
+        .bind(tokenClaim, row.id, owner, tokHash, now),
+      db.prepare(`UPDATE customers SET email_verified = 1, updated_at = ? WHERE owner = ? AND id = ?
+        AND EXISTS (SELECT 1 FROM customer_tokens WHERE id = ? AND owner = ? AND customer_id = ? AND used_at = ?)`)
+        .bind(now, owner, row.customerId, row.id, owner, row.customerId, tokenClaim),
     ]);
+    if (!consumed[1].meta.changes) throw new InputError('Link de verificação inválido ou expirado.', 400);
     return Response.json({ ok: true }, { headers: privateHeaders });
   }
 
   // ---- CART ----
   if (path === '/api/store/cart') {
-    const session = await getCustomerSession(request, db, owner);
+    const session = await getCustomerSession(request, db, env, owner);
     if (request.method === 'GET') {
       const { cart } = await resolveActiveCart(request, db, owner, session);
       const details = await computeCartDetails(db, owner, cart?.id);
@@ -547,7 +582,7 @@ export async function handleStoreCustomerApi(request, env, owner, { demo = false
   // ---- SHIPPING QUOTE ----
   if (path === '/api/store/shipping/quote' && request.method === 'POST') {
     verifySameOrigin(request);
-    const session = await getCustomerSession(request, db, owner);
+    const session = await getCustomerSession(request, db, env, owner);
     const body = await readJsonBody(request, 4096);
     const { cart } = await resolveActiveCart(request, db, owner, session);
     const details = await computeCartDetails(db, owner, cart?.id);
@@ -563,7 +598,7 @@ export async function handleStoreCustomerApi(request, env, owner, { demo = false
 
   // ---- CHECKOUT ----
   if (path === '/api/store/checkout' && request.method === 'POST') {
-    const session = await getCustomerSession(request, db, owner);
+    const session = await getCustomerSession(request, db, env, owner);
     if (!session) throw new InputError('Entre na sua conta para finalizar o pedido.', 401);
     requireCsrf(request, session);
     const ipHash = await clientIpHash(request);
@@ -598,6 +633,12 @@ export async function handleStoreCustomerApi(request, env, owner, { demo = false
          FROM customer_addresses WHERE owner = ? AND id = ? AND customer_id = ?`,
       ).bind(owner, addrId, session.customerId).first();
       if (!address) throw new InputError('Endereço selecionado não encontrado.', 404);
+      for (const [property, column] of Object.entries({
+        recipientName: 'recipient_name', zipcode: 'zipcode', street: 'street', number: 'number', complement: 'complement',
+        district: 'district', city: 'city', state: 'state',
+      })) {
+        address[property] = await revealSensitive(env, 'address:' + owner + ':' + session.customerId + ':' + address.id + ':' + column, address[property]);
+      }
     } else {
       address = validateAddressInput(body.address || {});
     }
@@ -611,9 +652,18 @@ export async function handleStoreCustomerApi(request, env, owner, { demo = false
     const selectedOption = quote.options.find(opt => opt.id === body.shippingOptionId) || quote.options[0];
     if (!selectedOption) throw new InputError('Selecione uma opção de entrega.');
 
+    if (selectedOption.id === 'manual-quote') {
+      throw new InputError('O frete ainda não tem valor confirmado. Configure uma cotação ou selecione a retirada antes de pagar.', 409);
+    }
     const paymentMethod = String(body.paymentMethod || 'pix');
     if (!['pix', 'credit_card', 'debit_card'].includes(paymentMethod)) {
       throw new InputError('Forma de pagamento inválida.');
+    }
+    if (!cartDetails.requiresSupplierConfirmation) {
+      const methods = paymentConfig(env, demo);
+      if (!methods.configured || !methods.supportedMethods.includes(paymentMethod)) {
+        throw new InputError('A forma de pagamento não está disponível neste ambiente.', 503);
+      }
     }
 
     const now = new Date().toISOString();
@@ -631,12 +681,18 @@ export async function handleStoreCustomerApi(request, env, owner, { demo = false
 
     const initialOrderStatus = cartDetails.requiresSupplierConfirmation ? 'awaiting_confirmation' : 'pending_payment';
     const notes = str(body.notes, 'observações do pedido', 500);
+    const protectedCustomerCpf = await protectSensitive(env, 'customer:' + owner + ':' + session.customerId + ':cpf', cpf);
+    const protectedCustomerPhone = await protectSensitive(env, 'customer:' + owner + ':' + session.customerId + ':phone', phone);
+    const protectedOrderName = await protectSensitive(env, 'order:' + owner + ':' + orderId + ':customer_name', session.name);
+    const protectedOrderCpf = await protectSensitive(env, 'order:' + owner + ':' + orderId + ':customer_cpf', cpf);
+    const protectedOrderPhone = await protectSensitive(env, 'order:' + owner + ':' + orderId + ':customer_phone', phone);
+    const protectedOrderAddress = await protectSensitiveJson(env, 'order:' + owner + ':' + orderId + ':shipping_address_json', address);
 
     try {
       const statements = [
         db.prepare(
           `UPDATE customers SET cpf = ?, phone = ?, updated_at = ? WHERE owner = ? AND id = ?`,
-        ).bind(cpf, phone, now, owner, session.customerId),
+        ).bind(protectedCustomerCpf, protectedCustomerPhone, now, owner, session.customerId),
         db.prepare(
           `INSERT INTO orders (
             owner, id, number, idempotency_key, customer_id, customer_name, customer_email, customer_cpf, customer_phone,
@@ -645,8 +701,8 @@ export async function handleStoreCustomerApi(request, env, owner, { demo = false
             shipping_days, requires_supplier_confirmation, notes, ordered_day, created_at, updated_at
           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'storefront', ?, 'pending', 'none', 'pending', 'none', ?, ?, ?, 0, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         ).bind(
-          owner, orderId, orderNumber, idempotencyKey, session.customerId, session.name, session.email, cpf, phone,
-          JSON.stringify(address), initialOrderStatus, subtotal, discount, freight, total, paymentMethod,
+          owner, orderId, orderNumber, idempotencyKey, session.customerId, protectedOrderName, session.email, protectedOrderCpf, protectedOrderPhone,
+          protectedOrderAddress, initialOrderStatus, subtotal, discount, freight, total, paymentMethod,
           selectedOption.method, selectedOption.carrier, selectedOption.service, selectedOption.estimatedDays,
           cartDetails.requiresSupplierConfirmation ? 1 : 0, notes, today(), now, now,
         ),
@@ -725,7 +781,7 @@ export async function handleStoreCustomerApi(request, env, owner, { demo = false
   }
 
   // ---- AUTHENTICATED CUSTOMER ACCOUNT ROUTES ----
-  const session = await getCustomerSession(request, db, owner);
+  const session = await getCustomerSession(request, db, env, owner);
   if (!session) throw new InputError('Entre na sua conta para acessar esta área.', 401);
 
   if (path === '/api/store/account/profile' && request.method === 'POST') {
@@ -738,11 +794,14 @@ export async function handleStoreCustomerApi(request, env, owner, { demo = false
     const whatsapp = body.whatsappConsent === true ? 1 : 0;
     const now = new Date().toISOString();
     const ipHash = await clientIpHash(request);
+    const protectedName = await protectSensitive(env, 'customer:' + owner + ':' + session.customerId + ':name', name);
+    const protectedCpf = await protectSensitive(env, 'customer:' + owner + ':' + session.customerId + ':cpf', cpf);
+    const protectedPhone = await protectSensitive(env, 'customer:' + owner + ':' + session.customerId + ':phone', phone);
     await db.batch([
       db.prepare(
         `UPDATE customers SET name = ?, cpf = ?, phone = ?, marketing_consent = ?, whatsapp_consent = ?, updated_at = ?
          WHERE owner = ? AND id = ?`,
-      ).bind(name, cpf, phone, marketing, whatsapp, now, owner, session.customerId),
+      ).bind(protectedName, protectedCpf, protectedPhone, marketing, whatsapp, now, owner, session.customerId),
       db.prepare(
         `INSERT INTO customer_consents (id, owner, customer_id, consent_type, granted, policy_version, ip_hash, created_at)
          VALUES (?, ?, ?, 'marketing', ?, '2.0', ?, ?)`,
@@ -786,7 +845,14 @@ export async function handleStoreCustomerApi(request, env, owner, { demo = false
         `SELECT id, label, recipient_name AS recipientName, zipcode, street, number, complement, district, city, state, is_default AS isDefault
          FROM customer_addresses WHERE owner = ? AND customer_id = ? ORDER BY is_default DESC, updated_at DESC`,
       ).bind(owner, session.customerId).all();
-      return Response.json({ addresses: rows.results }, { headers: privateHeaders });
+      const addresses = await Promise.all(rows.results.map(async address => {
+        for (const [property, column] of Object.entries({
+          label: 'label', recipientName: 'recipient_name', zipcode: 'zipcode', street: 'street', number: 'number',
+          complement: 'complement', district: 'district', city: 'city', state: 'state',
+        })) address[property] = await revealSensitive(env, 'address:' + owner + ':' + session.customerId + ':' + address.id + ':' + column, address[property]);
+        return address;
+      }));
+      return Response.json({ addresses }, { headers: privateHeaders });
     }
     if (request.method === 'POST') {
       requireCsrf(request, session);
@@ -800,6 +866,11 @@ export async function handleStoreCustomerApi(request, env, owner, { demo = false
       }
       const data = validateAddressInput(body);
       const addrId = body.id ? id(body.id) : 'adr-' + crypto.randomUUID();
+      const encrypted = {};
+      for (const [property, column] of Object.entries({
+        label: 'label', recipientName: 'recipient_name', zipcode: 'zipcode', street: 'street', number: 'number',
+        complement: 'complement', district: 'district', city: 'city', state: 'state',
+      })) encrypted[property] = await protectSensitive(env, 'address:' + owner + ':' + session.customerId + ':' + addrId + ':' + column, data[property]);
       const statements = [];
       if (data.isDefault) {
         statements.push(db.prepare('UPDATE customer_addresses SET is_default = 0 WHERE owner = ? AND customer_id = ?').bind(owner, session.customerId));
@@ -808,12 +879,12 @@ export async function handleStoreCustomerApi(request, env, owner, { demo = false
         statements.push(db.prepare(
           `UPDATE customer_addresses SET label = ?, recipient_name = ?, zipcode = ?, street = ?, number = ?, complement = ?, district = ?, city = ?, state = ?, is_default = ?, updated_at = ?
            WHERE owner = ? AND id = ? AND customer_id = ?`,
-        ).bind(data.label, data.recipientName, data.zipcode, data.street, data.number, data.complement, data.district, data.city, data.state, data.isDefault, now, owner, addrId, session.customerId));
+        ).bind(encrypted.label, encrypted.recipientName, encrypted.zipcode, encrypted.street, encrypted.number, encrypted.complement, encrypted.district, encrypted.city, encrypted.state, data.isDefault, now, owner, addrId, session.customerId));
       } else {
         statements.push(db.prepare(
           `INSERT INTO customer_addresses (owner, id, customer_id, label, recipient_name, zipcode, street, number, complement, district, city, state, is_default, created_at, updated_at)
            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-        ).bind(owner, addrId, session.customerId, data.label, data.recipientName, data.zipcode, data.street, data.number, data.complement, data.district, data.city, data.state, data.isDefault, now, now));
+        ).bind(owner, addrId, session.customerId, encrypted.label, encrypted.recipientName, encrypted.zipcode, encrypted.street, encrypted.number, encrypted.complement, encrypted.district, encrypted.city, encrypted.state, data.isDefault, now, now));
       }
       await db.batch(statements);
       return Response.json({ ok: true, id: addrId }, { headers: privateHeaders });
@@ -894,7 +965,7 @@ export async function handleStoreCustomerApi(request, env, owner, { demo = false
           shippingService: order.shipping_service,
           shippingDays: order.shipping_days,
           requiresSupplierConfirmation: Boolean(order.requires_supplier_confirmation),
-          shippingAddress: JSON.parse(order.shipping_address_json || '{}'),
+          shippingAddress: await revealSensitiveJson(env, 'order:' + owner + ':' + order.id + ':shipping_address_json', order.shipping_address_json),
           orderedDay: order.ordered_day,
           createdAt: order.created_at,
         },
@@ -980,13 +1051,21 @@ export async function handleStoreCustomerApi(request, env, owner, { demo = false
 
   if (path === '/api/store/account/privacy-export' && request.method === 'GET') {
     const [addresses, consents, orders] = await db.batch([
-      db.prepare('SELECT label, recipient_name AS recipientName, zipcode, street, number, complement, district, city, state FROM customer_addresses WHERE owner = ? AND customer_id = ?')
+      db.prepare('SELECT id, label, recipient_name AS recipientName, zipcode, street, number, complement, district, city, state FROM customer_addresses WHERE owner = ? AND customer_id = ?')
         .bind(owner, session.customerId),
       db.prepare('SELECT consent_type AS consentType, granted, policy_version AS policyVersion, created_at AS createdAt FROM customer_consents WHERE owner = ? AND customer_id = ? ORDER BY created_at DESC')
         .bind(owner, session.customerId),
       db.prepare('SELECT number, order_status AS orderStatus, payment_status AS paymentStatus, total, ordered_day AS day, created_at AS createdAt FROM orders WHERE owner = ? AND customer_id = ? ORDER BY created_at DESC')
         .bind(owner, session.customerId),
     ]);
+    const exportedAddresses = await Promise.all(addresses.results.map(async address => {
+      const result = { ...address };
+      for (const column of ['label', 'recipientName', 'zipcode', 'street', 'number', 'complement', 'district', 'city', 'state']) {
+        const dbColumn = ({ recipientName: 'recipient_name' })[column] || column;
+        result[column] = await revealSensitive(env, 'address:' + owner + ':' + session.customerId + ':' + address.id + ':' + dbColumn, address[column]);
+      }
+      return result;
+    }));
     return Response.json({
       exportedAt: new Date().toISOString(),
       profile: {
@@ -997,7 +1076,7 @@ export async function handleStoreCustomerApi(request, env, owner, { demo = false
         phone: session.phone,
         privacyAcceptedAt: session.privacyAcceptedAt,
       },
-      addresses: addresses.results,
+      addresses: exportedAddresses,
       consents: consents.results,
       orders: orders.results,
     }, { headers: privateHeaders });
