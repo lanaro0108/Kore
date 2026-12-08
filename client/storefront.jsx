@@ -1,18 +1,44 @@
 import { useEffect, useMemo, useState } from 'react';
 import { createRoot } from 'react-dom/client';
-import { ArrowLeft, ArrowRight, Bike, Check, ChevronDown, CircleAlert, MessageCircle, Package, Search, SlidersHorizontal } from 'lucide-react';
+import {
+  ArrowLeft, ArrowRight, Bike, Check, ChevronDown, CircleAlert, MessageCircle,
+  Package, Search, ShieldCheck, ShoppingBag, ShoppingCart, SlidersHorizontal, Truck, User,
+} from 'lucide-react';
 import { apiFetch, publicDemo } from './api-client.mjs';
 import { Brand } from './components.jsx';
 import { dayLabel, money } from './model.mjs';
+import { AccountPage, OrderDetailView } from './store-account.jsx';
+import { CartPage, CheckoutPage } from './store-checkout.jsx';
 
 const api = '/api/store';
 const root = document.getElementById('app');
 
-function Catalog() {
-  const [query, setQuery] = useState('');
-  const [filters, setFilters] = useState({ category: '', brand: '', make: '', model: '', version: '', year: '', availability: '', minPrice: '', maxPrice: '' });
-  const [page, setPage] = useState(1);
-  const [selection, setSelection] = useState('all');
+function initialCatalogState() {
+  const sp = new URLSearchParams(window.location.search);
+  return {
+    query: sp.get('q') || '',
+    selection: sp.get('sort') || (sp.get('featured') === '1' ? 'featured' : 'all'),
+    page: Math.max(1, Number(sp.get('page')) || 1),
+    filters: {
+      category: sp.get('category') || '',
+      brand: sp.get('brand') || '',
+      make: sp.get('make') || '',
+      model: sp.get('model') || '',
+      version: sp.get('version') || '',
+      year: sp.get('year') || '',
+      availability: sp.get('availability') || '',
+      minPrice: sp.get('minPrice') || '',
+      maxPrice: sp.get('maxPrice') || '',
+    },
+  };
+}
+
+function Catalog({ onAddToCart, addingId }) {
+  const init = useMemo(initialCatalogState, []);
+  const [query, setQuery] = useState(init.query);
+  const [filters, setFilters] = useState(init.filters);
+  const [page, setPage] = useState(init.page);
+  const [selection, setSelection] = useState(init.selection);
   const [showFilters, setShowFilters] = useState(false);
   const [catalog, setCatalog] = useState(null);
   const [motorcycles, setMotorcycles] = useState([]);
@@ -31,12 +57,19 @@ function Catalog() {
 
   useEffect(() => {
     const params = new URLSearchParams({ page: String(page) });
-    if (selection === 'featured') params.set('featured', '1');
-    if (selection === 'newest') params.set('sort', 'newest');
-    if (query.trim()) params.set('q', query.trim());
+    const urlParams = new URLSearchParams();
+    if (page > 1) urlParams.set('page', String(page));
+    if (selection === 'featured') { params.set('featured', '1'); urlParams.set('featured', '1'); }
+    else if (selection !== 'all') { params.set('sort', selection); urlParams.set('sort', selection); }
+    if (query.trim()) { params.set('q', query.trim()); urlParams.set('q', query.trim()); }
     for (const [key, value] of Object.entries(filters)) {
       if (!value) continue;
+      urlParams.set(key, value);
       params.set(key, ['minPrice', 'maxPrice'].includes(key) ? String(Math.round(Number(value) * 100)) : value);
+    }
+    const qs = urlParams.toString();
+    if (window.location.pathname === '/') {
+      window.history.replaceState(null, '', qs ? '/?' + qs : '/');
     }
     const controller = new AbortController();
     apiFetch(api + '/catalog?' + params, { signal: controller.signal }).then(async response => {
@@ -61,15 +94,21 @@ function Catalog() {
     <section className="store-hero">
       <div className="store-hero-copy">
         <h1>Peças para a sua moto</h1>
-        <p>Busque por nome, SKU ou código OEM e confira as aplicações cadastradas.</p>
+        <p>Busque por nome, SKU ou código OEM e confira a aplicação verificada para a sua motocicleta.</p>
         <label className="store-search"><Search size={20}/><input type="search" value={query}
-          onChange={event => { setQuery(event.target.value); setPage(1); }} placeholder="Ex.: pastilha de freio"
+          onChange={event => { setQuery(event.target.value); setPage(1); }} placeholder="Ex.: pastilha de freio, relação, SKU ou OEM"
           aria-label="Buscar peças"/></label>
       </div>
       <img className="store-hero-photo" src="/assets/store-hero.webp" alt="" fetchPriority="high" width="1200" height="800"/>
     </section>
 
-    {publicDemo && <div className="store-demo-note">Demonstração com dados fictícios. Solicitações não serão enviadas.</div>}
+    <section className="store-trust-strip" aria-label="Garantias comerciais">
+      <div><Check size={16}/><span>Aplicações conferidas por marca, modelo e ano</span></div>
+      <div><Truck size={16}/><span>Estoque próprio com reserva imediata e envio nacional</span></div>
+      <div><ShieldCheck size={16}/><span>Checkout seguro e acompanhamento do pedido na conta</span></div>
+    </section>
+
+    {publicDemo && <div className="store-demo-note">Demonstração com dados fictícios. Cobranças e solicitações usam ambiente simulado.</div>}
     <section className="store-fitment-filter panel" id="compatibilidade" aria-labelledby="fitment-title">
       <div className="store-fitment-heading">
         <span className="store-fitment-icon"><Bike size={22}/></span>
@@ -86,6 +125,16 @@ function Catalog() {
           placeholder="Todos" disabled={!filters.model || !yearOptions.length}/>
       </div>
     </section>
+
+    {catalog?.categories?.length > 0 && (
+      <div className="store-category-bar" role="navigation" aria-label="Categorias">
+        <button type="button" aria-pressed={!filters.category} onClick={() => filter('category', '')}>Todas as categorias</button>
+        {catalog.categories.map(cat => (
+          <button key={cat} type="button" aria-pressed={filters.category === cat} onClick={() => filter('category', filters.category === cat ? '' : cat)}>{cat}</button>
+        ))}
+      </div>
+    )}
+
     <section className="store-catalog" aria-labelledby="catalog-title">
       <div className="store-catalog-heading">
         <h2 id="catalog-title">Catálogo de peças</h2>
@@ -113,14 +162,23 @@ function Catalog() {
           </div>
         </aside>
         <div className="store-results">
-          <div className="store-selection" role="group" aria-label="Seleção do catálogo">
-            {[['all', 'Todos'], ['featured', 'Destaques'], ['newest', 'Mais recentes']].map(([value, label]) =>
+          <div className="store-selection" role="group" aria-label="Ordenação do catálogo">
+            {[
+              ['all', 'Todos'],
+              ['featured', 'Destaques'],
+              ['newest', 'Mais recentes'],
+              ['bestsellers', 'Mais vendidos'],
+              ['price_asc', 'Menor preço'],
+              ['price_desc', 'Maior preço'],
+            ].map(([value, label]) =>
               <button key={value} type="button" aria-pressed={selection === value}
                 onClick={() => { setSelection(value); setPage(1); }}>{label}</button>)}
           </div>
           {error ? <div className="store-message" role="alert"><CircleAlert size={19}/><span>{error}</span></div> : !catalog ?
             <div className="store-message" role="status">Carregando peças…</div> : catalog.items.length ? <>
-              <div className="store-product-grid">{catalog.items.map(product => <ProductCard key={product.slug} product={product}/>)}</div>
+              <div className="store-product-grid">{catalog.items.map(product => (
+                <ProductCard key={product.slug} product={product} onAddToCart={onAddToCart} adding={addingId === product.id}/>
+              ))}</div>
               {catalog.totalPages > 1 && <nav className="store-pagination" aria-label="Páginas do catálogo">
                 <button className="store-page-button" disabled={page <= 1} onClick={() => setPage(value => value - 1)}><ArrowLeft size={17}/>Anterior</button>
                 <span>Página {page} de {catalog.totalPages}</span>
@@ -145,7 +203,7 @@ function PriceInput({ label, value, onChange }) {
     onChange={event => onChange(event.target.value)} placeholder="0,00"/></label>;
 }
 
-function ProductCard({ product }) {
+function ProductCard({ product, onAddToCart, adding }) {
   return <article className="store-product-card">
     <a className="store-product-image" href={'/produto/' + encodeURIComponent(product.slug)} aria-label={'Ver ' + product.name}>
       {product.imageUrl ? <img src={product.imageUrl} alt="" loading="lazy"/> : <span className="store-image-placeholder"><Package size={34}/></span>}
@@ -156,6 +214,11 @@ function ProductCard({ product }) {
       <p className="store-sku">SKU {product.sku}</p>
       <strong className="store-price">{money(product.salePrice)}</strong>
       <Availability product={product}/>
+      {onAddToCart && (
+        <button type="button" className="store-card-add" disabled={adding} onClick={() => onAddToCart(product.id, 1)}>
+          <ShoppingCart size={15}/>{adding ? 'Adicionando…' : 'Adicionar ao carrinho'}
+        </button>
+      )}
     </div>
   </article>;
 }
@@ -166,13 +229,15 @@ function Availability({ product }) {
   return <span className="store-availability confirm">Consulte a disponibilidade</span>;
 }
 
-function ProductPage() {
+function ProductPage({ onAddToCart, addingId }) {
   let slug = window.location.pathname.slice('/produto/'.length);
   try { slug = decodeURIComponent(slug); } catch { slug = ''; }
   const [product, setProduct] = useState(null);
   const [error, setError] = useState('');
   const [quantity, setQuantity] = useState(1);
   const [photo, setPhoto] = useState(0);
+  const [addedFeedback, setAddedFeedback] = useState(false);
+
   useEffect(() => {
     const controller = new AbortController();
     apiFetch(api + '/products/' + encodeURIComponent(slug), { signal: controller.signal }).then(async response => {
@@ -183,7 +248,7 @@ function ProductPage() {
     }).catch(fault => { if (!controller.signal.aborted) setError(fault.message); });
     return () => controller.abort();
   }, [slug]);
-  const message = product ? `Olá, gostaria de solicitar um orçamento para ${product.name} (SKU ${product.sku}), quantidade ${quantity}.` : '';
+  const message = product ? `Olá, gostaria de consultar a disponibilidade de ${product.name} (SKU ${product.sku}), quantidade ${quantity}.` : '';
   const whatsapp = product?.whatsappPhone && !publicDemo ? `https://wa.me/${product.whatsappPhone}?text=${encodeURIComponent(message)}` : '';
 
   if (error) return <section className="store-detail-message"><CircleAlert size={24}/><h1>Produto indisponível</h1><p>{error}</p><a className="store-button" href="/">Voltar ao catálogo</a></section>;
@@ -212,9 +277,24 @@ function ProductPage() {
           {product.oemCodes.length > 0 && <div><dt>Códigos OEM</dt><dd>{product.oemCodes.join(', ')}</dd></div>}
         </dl>
         <label className="store-quantity">Quantidade<input type="number" min="1" max="100" value={quantity} onChange={event => setQuantity(Math.max(1, Math.min(100, Math.trunc(Number(event.target.value)) || 1)))}/></label>
-        {whatsapp ? <a className="store-button" href={whatsapp} target="_blank" rel="noopener noreferrer">Solicitar orçamento pelo WhatsApp <ArrowRight size={17}/></a> :
-          <p className="store-no-contact">{publicDemo ? 'A demonstração não envia solicitações.' : 'O contato comercial ainda não está configurado.'}</p>}
-        <small className="store-quote-note">Esta solicitação não gera pedido nem confirma pagamento.</small>
+        <div className="store-detail-actions">
+          <button type="button" className="store-button" disabled={addingId === product.id} onClick={async () => {
+            await onAddToCart(product.id, quantity);
+            setAddedFeedback(true);
+            setTimeout(() => setAddedFeedback(false), 3000);
+          }}><ShoppingCart size={17}/>{addedFeedback ? 'Adicionado ao carrinho' : 'Adicionar ao carrinho'}</button>
+          <button type="button" className="button button-secondary" style={{ minHeight: 47 }} disabled={addingId === product.id} onClick={async () => {
+            await onAddToCart(product.id, quantity);
+            window.location.href = '/checkout';
+          }}>Comprar agora <ArrowRight size={16}/></button>
+          {whatsapp && <a className="button button-secondary" style={{ minHeight: 47 }} href={whatsapp} target="_blank" rel="noopener noreferrer">
+            <MessageCircle size={16}/>Consultar no WhatsApp</a>}
+        </div>
+        <small className="store-quote-note">
+          {product.availability === 'own'
+            ? 'Entrega calculada por CEP no carrinho e no checkout. Estoque reservado na confirmação do pedido.'
+            : 'Para itens de fornecedor ou sob consulta, nossa equipe confirma a disponibilidade antes de liberar a cobrança.'}
+        </small>
       </div>
     </article>
     <section className="store-detail-section"><h2>Descrição</h2><p>{product.description || 'Não há descrição completa cadastrada.'}</p></section>
@@ -222,43 +302,110 @@ function ProductPage() {
       {product.fitments.length ? <ul className="store-fitments">{product.fitments.map((item, index) => <li key={index}><strong>{item.make} {item.model} {item.version}</strong><span>{item.yearFrom}–{item.yearTo}</span>{item.notes && <small>{item.notes}</small>}</li>)}</ul> :
         <p>Esta peça ainda não tem compatibilidade cadastrada. Confirme a aplicação com a equipe antes da compra.</p>}
     </section>
-    {product.related.length > 0 && <section className="store-detail-section"><h2>Outras peças da categoria</h2><div className="store-product-grid">{product.related.map(item => <ProductCard key={item.slug} product={item}/>)}</div></section>}
+    {product.related.length > 0 && <section className="store-detail-section"><h2>Outras peças da categoria</h2><div className="store-product-grid">{product.related.map(item => <ProductCard key={item.slug} product={item} onAddToCart={onAddToCart} adding={addingId === item.id}/>)}</div></section>}
   </>;
 }
 
 function PrivacyPage() {
   return <article className="store-privacy">
-    <span className="store-eyebrow">KORE · PRIVACIDADE</span>
-    <h1>Privacidade</h1>
-    <p>O catálogo público permite pesquisar produtos sem criar uma conta. A KORE ainda não oferece cadastro de consumidor, checkout ou pagamento pelo site.</p>
-    <h2>Solicitação de orçamento</h2>
-    <p>Ao escolher o WhatsApp, o site abre uma conversa com o contato comercial configurado e preenche apenas o produto, o SKU e a quantidade escolhida. Você decide se envia a mensagem. Não inclua CPF, endereço ou dados de pagamento nessa solicitação.</p>
-    <h2>Dados técnicos de navegação</h2>
-    <p>A infraestrutura Cloudflare processa dados técnicos necessários para entregar e proteger o site. A empresa deve validar os detalhes de retenção, os canais de atendimento e a versão final desta política antes da publicação comercial.</p>
-    <h2>Pedidos de privacidade</h2>
-    <p>Para publicar esta página, a KORE deve informar um canal de contato para solicitações relacionadas a dados pessoais e validar este texto com o responsável pela empresa.</p>
+    <span className="store-eyebrow">KORE · PRIVACIDADE E LGPD</span>
+    <h1>Política de Privacidade</h1>
+    <p>A KORE trata dados pessoais exclusivamente para viabilizar o catálogo, criação de conta de consumidor, processamento de pedidos, emissão de documentos fiscais, entregas e suporte ao cliente.</p>
+    <h2>Dados coletados</h2>
+    <p>Na criação da conta e no checkout, coletamos nome, e-mail, CPF, telefone e endereço de entrega. Dados de cartão de crédito ou débito são processados diretamente pelo provedor de pagamentos autorizado, sem armazenamento de número completo ou CVV nos servidores da KORE.</p>
+    <h2>Seus direitos (LGPD)</h2>
+    <p>Na área <a href="/conta" style={{ textDecoration: 'underline' }}>Minha conta</a>, você pode visualizar e corrigir seus dados, gerenciar consentimentos de comunicação, exportar seus dados cadastrais em JSON e solicitar a anonimização da conta, observadas as obrigações legais de guarda de registros fiscais e contábeis.</p>
+    <h2>Segurança e infraestrutura</h2>
+    <p>As sessões utilizam cookies HttpOnly protegidos, senhas armazenadas com derivação criptográfica PBKDF2-SHA256 e tráfego protegido por Cloudflare Workers e D1.</p>
   </article>;
 }
 
 function Storefront() {
-  const detail = window.location.pathname.startsWith('/produto/');
+  const path = window.location.pathname;
+  const detail = path.startsWith('/produto/');
   const phone = root.dataset.whatsappPhone;
-  const privacy = window.location.pathname === '/politica-de-privacidade';
+  const privacy = path === '/politica-de-privacidade';
+  const isCart = path === '/carrinho';
+  const isCheckout = path.startsWith('/checkout');
+  const isAccount = path === '/conta';
+  const isOrderTrack = path.startsWith('/pedido/');
+
+  const [auth, setAuth] = useState({ customer: null, csrfToken: '' });
+  const [cart, setCart] = useState({ items: [], subtotal: 0, itemCount: 0 });
+  const [addingId, setAddingId] = useState('');
+  const [toast, setToast] = useState('');
+
+  const refreshCart = () => apiFetch('/api/store/cart').then(r => r.json()).then(c => { if (c && Array.isArray(c.items)) setCart(c); }).catch(() => {});
+  const refreshAuth = () => apiFetch('/api/store/auth/me').then(r => r.json()).then(a => { if (a) setAuth(a); }).catch(() => {});
+
+  useEffect(() => {
+    refreshAuth();
+    refreshCart();
+  }, []);
+
+  async function addToCart(productId, quantity = 1) {
+    setAddingId(productId);
+    try {
+      const res = await apiFetch('/api/store/cart', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', ...(auth?.csrfToken ? { 'x-csrf-token': auth.csrfToken } : {}) },
+        body: JSON.stringify({ action: 'add', productId, quantity }),
+      });
+      const json = await res.json();
+      if (res.ok && json.items) {
+        setCart(json);
+        setToast('Peça adicionada ao carrinho');
+        setTimeout(() => setToast(''), 3000);
+      }
+    } finally {
+      setAddingId('');
+    }
+  }
+
   return <div className="storefront">
     <a className="store-skip" href="#store-main">Pular para o conteúdo</a>
     <header className="store-header masthead">
       <div className="store-header-inner masthead-inner">
         <a className="store-brand brand-link" href="/" aria-label="KORE Motopeças, início"><Brand/><span>Motopeças</span></a>
         <nav className="masthead-nav" aria-label="Navegação principal">
-          <a className={privacy ? undefined : 'active'} href="/#catalog-title">Catálogo</a>
+          <a className={!privacy && !isCart && !isCheckout && !isAccount ? 'active' : undefined} href="/#catalog-title">Catálogo</a>
           <a href="/#compatibilidade">Compatibilidade</a>
         </nav>
-        {phone && <a className="store-contact mode-pill" href={'https://wa.me/' + phone} target="_blank"
-          rel="noopener noreferrer" aria-label="Atendimento pelo WhatsApp"><MessageCircle size={16}/><span>Atendimento</span></a>}
+        <div style={{ marginLeft: 'auto', display: 'flex', alignItems: 'center', gap: 10 }}>
+          <a className="mode-pill" href="/carrinho" aria-label="Carrinho de compras">
+            <ShoppingCart size={16}/><span>Carrinho ({cart.itemCount || 0})</span>
+          </a>
+          <a className="mode-pill" href="/conta" aria-label="Minha conta">
+            <User size={16}/><span>{auth?.customer ? auth.customer.name.split(' ')[0] : 'Entrar'}</span>
+          </a>
+          {phone && <a className="store-contact mode-pill" href={'https://wa.me/' + phone} target="_blank"
+            rel="noopener noreferrer" aria-label="Atendimento pelo WhatsApp"><MessageCircle size={16}/><span>Atendimento</span></a>}
+        </div>
       </div>
     </header>
-    <main className="store-main" id="store-main">{privacy ? <PrivacyPage/> : detail ? <ProductPage/> : <Catalog/>}</main>
-    <footer className="store-footer" id="store-footer"><div><Brand/><p>Peças e acessórios para motocicletas.</p></div><div><strong>Atendimento</strong>{phone ? <p><a href={'https://wa.me/' + phone} target="_blank" rel="noopener noreferrer">Fale com a equipe pelo WhatsApp</a></p> : <p>Contato comercial ainda indisponível.</p>}</div><a href="/politica-de-privacidade">Privacidade</a><span>© KORE</span></footer>
+    <main className="store-main" id="store-main">
+      {privacy ? <PrivacyPage/> :
+        isCart ? <CartPage cart={cart} auth={auth} onCartChange={setCart} onCheckout={() => { window.location.href = '/checkout'; }}/> :
+          isCheckout ? <CheckoutPage cart={cart} auth={auth} onAuthChange={data => { setAuth(data); refreshCart(); }} onCartRefresh={refreshCart}/> :
+            isAccount ? <AccountPage auth={auth} onAuthChange={data => { setAuth(data); refreshCart(); }}/> :
+              isOrderTrack ? (auth?.customer ? <OrderDetailView orderNumber={decodeURIComponent(path.slice('/pedido/'.length))} auth={auth} onBack={() => { window.location.href = '/conta'; }}/> : <AccountPage auth={auth} onAuthChange={setAuth}/>) :
+                detail ? <ProductPage onAddToCart={addToCart} addingId={addingId}/> :
+                  <Catalog onAddToCart={addToCart} addingId={addingId}/>}
+    </main>
+    {toast && <div className="toast" role="status"><Check size={17}/><span>{toast}</span><a href="/carrinho" style={{ textDecoration: 'underline', marginLeft: 8 }}>Ver carrinho</a></div>}
+    <footer className="store-footer" id="store-footer">
+      <div><Brand/><p>Peças e acessórios para motocicletas com compatibilidade verificada e operação comercial integrada.</p></div>
+      <div>
+        <strong>Atendimento</strong>
+        {phone ? <p><a href={'https://wa.me/' + phone} target="_blank" rel="noopener noreferrer">Fale com a equipe pelo WhatsApp</a></p> : <p>Atendimento direto na sua conta e acompanhamento de pedidos.</p>}
+      </div>
+      <div style={{ display: 'grid', gap: 6 }}>
+        <a href="/conta">Minha conta</a>
+        <a href="/carrinho">Carrinho</a>
+        <a href="/politica-de-privacidade">Privacidade e LGPD</a>
+      </div>
+      <span>© KORE</span>
+    </footer>
   </div>;
 }
 

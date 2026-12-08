@@ -46,7 +46,11 @@ const imageBucket = {
 createServer(async (incoming, outgoing) => {
   try {
     const headers = new Headers(incoming.headers);
-    headers.set('oai-authenticated-user-id', 'local-preview');
+    if (!headers.get('oai-authenticated-user-id')) {
+      headers.set('oai-authenticated-user-id', 'local-preview');
+      headers.set('oai-authenticated-user-email', 'operador@kore.local');
+      headers.set('oai-authenticated-user-name', 'Operador Local');
+    }
     const options = { method: incoming.method, headers };
     if (!['GET', 'HEAD'].includes(incoming.method)) {
       options.body = Readable.toWeb(incoming);
@@ -59,6 +63,11 @@ createServer(async (incoming, outgoing) => {
       KORE_STORE_OWNER: process.env.KORE_STORE_OWNER || JSON.stringify(['local-preview', 'live']),
       KORE_STORE_ORIGIN: 'http://' + (incoming.headers.host || '127.0.0.1:4173'),
       KORE_WHATSAPP_PHONE: process.env.KORE_WHATSAPP_PHONE || '',
+      KORE_PAYMENT_PROVIDER: process.env.KORE_PAYMENT_PROVIDER || 'sandbox',
+      KORE_ENV: process.env.KORE_ENV || 'development',
+      MELHOR_ENVIO_TOKEN: process.env.MELHOR_ENVIO_TOKEN || '',
+      MELHOR_ENVIO_ENV: process.env.MELHOR_ENVIO_ENV || 'sandbox',
+      KORE_ORIGIN_CEP: process.env.KORE_ORIGIN_CEP || '',
     });
     outgoing.writeHead(response.status, Object.fromEntries(response.headers));
     if (response.body && incoming.method !== 'HEAD') Readable.fromWeb(response.body).pipe(outgoing);

@@ -8,22 +8,30 @@ import { Brand, Dialog, Empty, FilterInput, History, InlineError, Loading, PageH
 import { DailyReport } from './daily-report.jsx';
 import { InvoiceDialog, Invoices } from './invoices.jsx';
 import { Imports } from './imports.jsx';
-import { RecordForm } from './forms.jsx';
+import { RecordForm, StockAdjustDialog } from './forms.jsx';
 import { Prices, Products, Sales, Settings, Suppliers } from './views.jsx';
+import { AdminDashboard } from './admin-dashboard.jsx';
+import { Orders } from './admin-orders.jsx';
+import { Finance } from './admin-finance.jsx';
+import { Pricing } from './admin-pricing.jsx';
 import { model, normalize, shiftDay, today } from './model.mjs';
 
 const links = {
-  relatorios: 'Relatório diário',
-  importacoes: 'Importações',
+  dashboard: 'Visão geral',
+  pedidos: 'Pedidos',
+  financeiro: 'Financeiro',
   produtos: 'Peças',
+  precificacao: 'Precificação',
+  importacoes: 'Importações',
   fornecedores: 'Fornecedores',
-  vendas: 'Vendas',
+  relatorios: 'Cotações',
   'notas-fiscais': 'Notas fiscais',
+  vendas: 'Vendas legado',
   monitoramento: 'Histórico de preços',
   configuracoes: 'Configurações',
 };
 const defaultPage = 'relatorios';
-const mainPages = ['relatorios', 'importacoes', 'produtos', 'fornecedores', 'vendas', 'notas-fiscais'];
+const mainPages = ['dashboard', 'pedidos', 'financeiro', 'produtos', 'precificacao', 'importacoes', 'fornecedores', 'relatorios', 'notas-fiscais'];
 const modeLabels = { demo: 'Demonstração', live: 'Minha operação', 'demo-legacy': 'Demonstração anterior' };
 
 function locationPage() {
@@ -182,6 +190,8 @@ function App() {
     window.location.hash = 'relatorios';
   };
   const common = { data, open, period, changePeriod: setPeriod, setRange: setReportRange, openHistory };
+  const perms = new Set(data?.user?.permissions || []);
+  const can = perm => perms.has('*') || perms.has(perm);
   const fault = failure?.key === key ? failure.message : null;
 
   return <div className="application">
@@ -191,7 +201,7 @@ function App() {
     <main className="content" id="main-content" tabIndex="-1">
       {page === 'relatorios' ? <DailyReport data={data} day={reportDay} latestDay={dated} setDay={setReportDay}
         open={open} openHistory={openHistory} fault={fault} retry={refresh}/> :
-        page === 'configuracoes' ? <Settings mode={mode} changeMode={changeMode} fiscal={data?.fiscal} legacyDemo={data?.legacyDemo}/> : !data ? <>
+        page === 'configuracoes' ? <Settings mode={mode} changeMode={changeMode} fiscal={data?.fiscal} legacyDemo={data?.legacyDemo} integrations={data?.integrations} user={data?.user}/> : !data ? <>
         <PageHeading title={links[page]}/>
         <section className="panel">
           {fault ? <Empty icon={Activity} title="Não foi possível abrir os dados" description={fault}
@@ -199,6 +209,11 @@ function App() {
         </section>
       </> : <>
         {fault && <InlineError message={fault}/>}
+        {page === 'dashboard' && <AdminDashboard data={data} onAdjustStock={product => open('stock', product)} onOpenOrder={() => { window.location.hash = 'pedidos'; }}/>}
+        {page === 'pedidos' && <Orders data={data} mode={mode} canWrite={can('orders.write')} onRefresh={refresh}
+          openInvoiceForOrder={order => open('invoice', { order, environment: data.fiscal?.environment })}/>}
+        {page === 'financeiro' && <Finance mode={mode} canWrite={can('payments.write')} onRefreshParent={refresh}/>}
+        {page === 'precificacao' && <Pricing data={data} mode={mode} canWrite={can('pricing.write')} onRefresh={refresh}/>}
         {page === 'fornecedores' && <Suppliers {...common}/>}
         {page === 'produtos' && <Products {...common}/>}
         {page === 'importacoes' && <Imports data={data} mode={mode} openReport={openReport} onImported={() => refresh()}/>}
@@ -210,6 +225,7 @@ function App() {
     {modal?.kind === 'mode' && <WorkspaceDialog mode={mode} legacyDemo={data?.legacyDemo} onClose={close} onChange={changeMode}/>}
     {modal?.kind === 'search' && <SearchDialog data={data} onClose={close} open={open}/>}
     {modal?.kind === 'invoice' && data && <InvoiceDialog {...modal.record} mode={mode} data={data} onClose={close} onChanged={refresh}/>}
+    {modal?.kind === 'stock' && data && <StockAdjustDialog product={modal.record} data={data} mode={mode} onClose={close} onSaved={saved}/>}
     {modal?.kind === 'history' && data && <History data={data} mode={mode} {...modal.record} onClose={close}/>}
     {modal && ['supplier', 'product', 'price', 'sale', 'saleStatus'].includes(modal.kind) && data &&
       <RecordForm key={modal.kind + ':' + (modal.record?.id || modal.record?.productId || '')}

@@ -1,4 +1,5 @@
 import { id, InputError, str } from './input.mjs';
+import { sendNotification } from './notifications.mjs';
 
 const hosts = {
   homologacao: 'https://homologacao.focusnfe.com.br',
@@ -14,6 +15,7 @@ const providerStates = {
 const editable = new Set(['draft', 'rejected']);
 const submitted = new Set(['sending', 'processing', 'authorized', 'cancelled', 'denied']);
 const sellerPaid = new Set(['paid', 'ordered', 'shipped', 'delivered']);
+const orderPaid = new Set(['paid', 'partially_refunded']);
 const states = new Set('AC AL AP AM BA CE DF ES GO MA MT MS MG PA PB PR PE PI RJ RN RS RO RR SC SP SE TO'.split(' '));
 const privateHeaders = { 'Cache-Control': 'private, no-store' };
 
@@ -122,6 +124,19 @@ function extras(value, label, totals = false) {
 }
 
 function payloadFor(form, sale, credentials, environment) {
+  return buildNfePayload(form, [{
+    sku: sale.sku,
+    productName: sale.productName,
+    quantity: sale.quantity,
+    unitPrice: sale.unitPrice,
+    discount: 0,
+    ncm: form.ncm,
+    cfop: form.cfop,
+    origin: form.origin,
+  }], credentials, environment);
+}
+
+function buildNfePayload(form, items, credentials, environment) {
   for (const [key, [label]] of Object.entries(draftFields)) {
     if (!['recipientIE', 'email', 'paymentIntegration', 'paymentAcquirer', 'paymentAuth', 'extraItem', 'extraTotals', 'extraInfo'].includes(key) && !form[key]) throw new InputError('Preencha ' + label + '.');
   }
@@ -133,6 +148,7 @@ function payloadFor(form, sale, credentials, environment) {
   if (ieType === 1 || form.recipientIE) matches(form.recipientIE, /^\d{2,14}$/, 'a inscrição estadual do destinatário');
   const total = brl(form.total, 'o valor total fiscal');
   const freight = brl(form.freight, 'o frete cobrado');
+  const freightCents = Math.round(Number(freight) * 100);
   const freightMode = choices(form.freightMode, ['0', '1', '2', '3', '4', '9'], 'a modalidade do frete');
   if (freightMode === 9 && Number(freight) > 0) throw new InputError('O valor do frete deve ser zero para a modalidade sem frete.');
   if (!['01', '02', '03', '04', '05', '10', '11', '12', '13', '15', '16', '17', '18', '19', '20', '21', '22'].includes(form.payment)) {
@@ -149,8 +165,42 @@ function payloadFor(form, sale, credentials, environment) {
   }
   const email = environment === 'producao' && form.email ?
     matches(form.email, /^[^\s@,;]+@[^\s@,;]+\.[^\s@,;]+$/, 'o e-mail do destinatário') : '';
-  const gross = (sale.unitPrice * sale.quantity / 100).toFixed(2);
-  const unitValue = (sale.unitPrice / 100).toFixed(2);
+  const grossCents = items.reduce((acc, item) => acc + item.unitPrice * item.quantity, 0);
+  const gross = (grossCents / 100).toFixed(2);
+  let remainingFreight = freightCents;
+  const nfeItems = items.map((item, idx) => {
+    const itemGrossCents = item.unitPrice * item.quantity;
+    const itemFreightCents = idx === items.length - 1
+      ? remainingFreight
+      : (grossCents > 0 ? Math.floor(freightCents * itemGrossCents / grossCents) : 0);
+    remainingFreight -= itemFreightCents;
+    const itemNcm = matches((item.ncm || form.ncm).replace(/\D/g, ''), /^\d{8}$/, `o NCM do item ${idx + 1}`);
+    const itemCfop = matches(item.cfop || form.cfop, /^[56]\d{3}$/, `o CFOP de saída do item ${idx + 1}`);
+    const itemOrigin = choices(item.origin || form.origin, ['0', '1', '2', '3', '4', '5', '6', '7', '8'], 'a origem do produto');
+    const unitValue = (item.unitPrice / 100).toFixed(2);
+    return {
+      ...extras(form.extraItem, 'tributos do item'),
+      numero_item: idx + 1,
+      codigo_produto: String(item.sku || '').slice(0, 60),
+      descricao: String(item.productName || '').slice(0, 120),
+      codigo_ncm: itemNcm,
+      cfop: itemCfop,
+      unidade_comercial: form.unit.toUpperCase(),
+      quantidade_comercial: item.quantity,
+      valor_unitario_comercial: unitValue,
+      unidade_tributavel: form.unit.toUpperCase(),
+      quantidade_tributavel: item.quantity,
+      valor_unitario_tributavel: unitValue,
+      valor_bruto: (itemGrossCents / 100).toFixed(2),
+      valor_frete: (itemFreightCents / 100).toFixed(2),
+      ...(item.discount > 0 ? { valor_desconto: (item.discount / 100).toFixed(2) } : {}),
+      inclui_no_total: 1,
+      icms_origem: itemOrigin,
+      icms_situacao_tributaria: matches(form.icms, /^\d{2,3}(?:_[a-z]{2,8})?$/, 'a situação tributária do ICMS'),
+      pis_situacao_tributaria: matches(form.pis, /^\d{2}$/, 'a situação tributária do PIS'),
+      cofins_situacao_tributaria: matches(form.cofins, /^\d{2}$/, 'a situação tributária da Cofins'),
+    };
+  });
   return {
     ...extras(form.extraTotals, 'totais tributários', true),
     cnpj_emitente: credentials.issuer,
@@ -179,33 +229,14 @@ function payloadFor(form, sale, credentials, environment) {
     valor_frete: freight,
     valor_total: total,
     formas_pagamento: [payment],
-    items: [{
-      ...extras(form.extraItem, 'tributos do item'),
-      numero_item: 1,
-      codigo_produto: sale.sku.slice(0, 60),
-      descricao: sale.productName.slice(0, 120),
-      codigo_ncm: matches(form.ncm, /^\d{8}$/, 'o NCM'),
-      cfop: matches(form.cfop, /^[56]\d{3}$/, 'o CFOP de saída'),
-      unidade_comercial: form.unit.toUpperCase(),
-      quantidade_comercial: sale.quantity,
-      valor_unitario_comercial: unitValue,
-      unidade_tributavel: form.unit.toUpperCase(),
-      quantidade_tributavel: sale.quantity,
-      valor_unitario_tributavel: unitValue,
-      valor_bruto: gross,
-      valor_frete: freight,
-      inclui_no_total: 1,
-      icms_origem: choices(form.origin, ['0', '1', '2', '3', '4', '5', '6', '7', '8'], 'a origem do produto'),
-      icms_situacao_tributaria: matches(form.icms, /^\d{2,3}(?:_[a-z]{2,8})?$/, 'a situação tributária do ICMS'),
-      pis_situacao_tributaria: matches(form.pis, /^\d{2}$/, 'a situação tributária do PIS'),
-      cofins_situacao_tributaria: matches(form.cofins, /^\d{2}$/, 'a situação tributária da Cofins'),
-    }],
+    items: nfeItems,
   };
 }
 
-async function provider(credentials, path, payload) {
+async function provider(credentials, path, payload, method = null) {
+  const httpMethod = method || (payload ? 'POST' : 'GET');
   return fetch(credentials.origin + path, {
-    method: payload ? 'POST' : 'GET',
+    method: httpMethod,
     headers: { Accept: 'application/json', Authorization: 'Basic ' + btoa(credentials.token + ':'),
       ...(payload ? { 'Content-Type': 'application/json' } : {}) },
     redirect: 'error',
@@ -304,6 +335,7 @@ async function download(row, credentials, file) {
 export async function handleInvoice(request, env, owner, mode) {
   const db = env.DB;
   const search = new URL(request.url).searchParams;
+  if (search.has('order')) return handleOrderInvoice(request, env, owner, mode);
   const saleId = id(search.get('sale'));
   const settings = fiscalInfo(env, mode);
   const environment = search.get('env') || settings.environment;
@@ -370,4 +402,252 @@ export async function handleInvoice(request, env, owner, mode) {
     throw new InputError('Ação fiscal indisponível.', 409);
   }
   return output(await load(db, owner, saleId, environment));
+}
+
+
+async function recordFiscalEvent(db, { owner, orderId = null, saleId = null, environment, eventType, status, message = '', payload = {} }) {
+  try {
+    await db.prepare(
+      `INSERT INTO fiscal_events (id, owner, order_id, sale_id, environment, event_type, status, message, payload_json, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    ).bind('fev-' + crypto.randomUUID(), owner, orderId, saleId, environment, eventType, status, String(message || '').slice(0, 500), JSON.stringify(payload).slice(0, 4000), new Date().toISOString()).run();
+  } catch (err) {
+    console.error('Fiscal event log error', err.name);
+  }
+}
+
+async function applyOrderProvider(db, env, row, order, response, sending, mode) {
+  let parsed;
+  try { parsed = await response.json(); } catch { parsed = {}; }
+  if (!parsed || typeof parsed !== 'object') parsed = {};
+  const providerStatus = typeof parsed.status === 'string' ? parsed.status : '';
+  const knownStatus = Object.hasOwn(providerStates, providerStatus) ? providerStates[providerStatus] : null;
+  let status = row.status;
+  let message = typeof parsed.mensagem_sefaz === 'string' ? parsed.mensagem_sefaz :
+    typeof parsed.mensagem === 'string' ? parsed.mensagem : null;
+
+  if (knownStatus && (response.ok || knownStatus === 'rejected' && response.status === 422) && (!parsed.ref || parsed.ref === row.reference)) {
+    status = knownStatus;
+  } else if (sending && !String(parsed.codigo || '').startsWith('nfe_') &&
+    ([400, 401, 403, 415].includes(response.status) || response.status === 422 && Array.isArray(parsed.erros))) {
+    status = 'rejected';
+    message ||= 'O emissor recusou a solicitação. Confira os dados e a configuração.';
+  } else if (!sending && response.status === 404 && ['sending', 'processing'].includes(row.status)) {
+    status = 'processing';
+    const waited = Date.now() - Date.parse(row.updated_at) > 60000;
+    if (waited) status = 'rejected';
+    message = waited ? 'A referência não foi localizada. Você pode reenviar com a mesma referência.' : 'Referência ainda não localizada. Consulte novamente em instantes.';
+  } else if (sending) {
+    status = 'processing';
+    message ||= 'Resposta inconclusiva. Consulte o status antes de qualquer reenvio.';
+  } else {
+    throw new InputError('O emissor não retornou um status de autorização. Tente consultar novamente.', 502);
+  }
+
+  const authorized = status === 'authorized';
+  const now = new Date().toISOString();
+  const text = (value, limit) => typeof value === 'string' || typeof value === 'number' ? String(value).slice(0, limit) : null;
+  const nextNumber = authorized ? text(parsed.numero, 20) || row.number : row.number;
+  const nextKey = authorized ? text(parsed.chave_nfe, 64) || row.access_key : row.access_key;
+  const nextXml = authorized ? documentPath(parsed.caminho_xml_nota_fiscal) || row.xml_path : row.xml_path;
+  const nextDanfe = authorized ? documentPath(parsed.caminho_danfe) || row.danfe_path : row.danfe_path;
+
+  await db.batch([
+    db.prepare(
+      `UPDATE order_invoices SET status = ?, number = ?, access_key = ?, xml_path = ?, danfe_path = ?,
+        message = ?, revision = revision + 1, updated_at = ?
+       WHERE owner = ? AND order_id = ? AND environment = ? AND revision = ?`,
+    ).bind(status, nextNumber, nextKey, nextXml, nextDanfe, message?.slice(0, 800) || null,
+      status === row.status && response.status === 404 ? row.updated_at : now,
+      row.owner, row.order_id, row.environment, row.revision),
+    db.prepare(`UPDATE orders SET fiscal_status = ?, updated_at = ? WHERE owner = ? AND id = ?`)
+      .bind(status, now, row.owner, row.order_id),
+  ]);
+
+  await recordFiscalEvent(db, {
+    owner: row.owner,
+    orderId: row.order_id,
+    environment: row.environment,
+    eventType: sending ? 'send_response' : 'refresh_response',
+    status,
+    message: message || '',
+    payload: { numero: nextNumber, chave_nfe: nextKey },
+  });
+
+  if (authorized && order?.customer_email && row.status !== 'authorized') {
+    await sendNotification(db, env, {
+      owner: row.owner,
+      template: 'invoice_available',
+      recipient: order.customer_email,
+      data: { name: order.customer_name, orderNumber: order.number, invoiceNumber: nextNumber || '' },
+      referenceType: 'order',
+      referenceId: row.order_id,
+      idempotencyKey: `nfe_auth:${row.order_id}:${row.environment}`,
+      isDemo: mode !== 'live',
+    });
+  }
+}
+
+export async function handleOrderInvoice(request, env, owner, mode) {
+  const db = env.DB;
+  const search = new URL(request.url).searchParams;
+  const orderId = id(search.get('order'));
+  const settings = fiscalInfo(env, mode);
+  const environment = search.get('env') || settings.environment;
+  if (!Object.hasOwn(hosts, environment) || (mode !== 'live' && environment !== 'homologacao')) {
+    throw new InputError('Ambiente fiscal inválido.');
+  }
+
+  const order = await db.prepare(
+    `SELECT id, number, customer_name AS customerName, customer_email AS customerEmail, customer_cpf AS customerCpf,
+            shipping_address_json AS shippingAddressJson, order_status AS orderStatus, payment_status AS paymentStatus,
+            freight, discount, total
+     FROM orders WHERE owner = ? AND id = ?`,
+  ).bind(owner, orderId).first();
+  if (!order) throw new InputError('Pedido não encontrado.', 404);
+
+  const itemsRes = await db.prepare(
+    `SELECT oi.product_id AS productId, oi.sku, oi.product_name AS productName, oi.quantity, oi.unit_price AS unitPrice, oi.discount,
+            p.ncm, p.cfop_default AS cfop, p.origin_code AS origin
+     FROM order_items oi LEFT JOIN products p ON p.owner = oi.owner AND p.id = oi.product_id
+     WHERE oi.owner = ? AND oi.order_id = ? ORDER BY oi.created_at ASC`,
+  ).bind(owner, orderId).all();
+  const orderItems = itemsRes.results;
+  if (!orderItems.length) throw new InputError('O pedido não possui itens para faturamento.', 409);
+
+  const loadOrderInvoice = () => db.prepare(
+    `SELECT * FROM order_invoices WHERE owner = ? AND order_id = ? AND environment = ?`,
+  ).bind(owner, orderId, environment).first();
+
+  const row = await loadOrderInvoice();
+  const creds = config(env, environment);
+  const configured = mode === 'live' && creds.ready && (!row?.issuer || row.issuer === creds.issuer);
+  const canSend = configured && environment === settings.environment && orderPaid.has(order.paymentStatus) && order.orderStatus !== 'cancelled';
+
+  const output = current => Response.json({
+    invoice: details(current),
+    environment,
+    configured,
+    canSend,
+    order: {
+      id: order.id,
+      number: order.number,
+      customerName: order.customerName,
+      customerEmail: order.customerEmail,
+      customerCpf: order.customerCpf,
+      shippingAddress: (() => { try { return JSON.parse(order.shippingAddressJson || '{}'); } catch { return {}; } })(),
+      freight: order.freight,
+      total: order.total,
+      items: orderItems,
+    },
+  }, { headers: privateHeaders });
+
+  if (request.method === 'GET' && !search.has('file')) return output(row);
+  const file = search.get('file');
+  if (request.method === 'GET' && (file === 'xml' || file === 'danfe')) {
+    if (!configured || !row) throw new InputError('Documento indisponível.', 404);
+    return download(row, creds, file);
+  }
+
+  if (request.method !== 'POST' || request.headers.get('sec-fetch-site') === 'cross-site' ||
+    !request.headers.get('content-type')?.toLowerCase().startsWith('application/json')) {
+    throw new InputError('Requisição fiscal inválida.', 405);
+  }
+  const raw = await request.text();
+  if (raw.length > 24000) throw new InputError('Os dados fiscais excederam o limite.', 413);
+  let body;
+  try { body = JSON.parse(raw); } catch { throw new InputError('Dados fiscais inválidos.'); }
+
+  const now = new Date().toISOString();
+  if (body?.action === 'save') {
+    if (order.orderStatus === 'cancelled' || (row && !editable.has(row.status))) {
+      throw new InputError('Esta nota não pode ser editada.', 409);
+    }
+    if (environment !== settings.environment) throw new InputError('Este não é o ambiente fiscal ativo.', 409);
+    const form = readDraft(body.draft);
+    if (row) {
+      const updated = await db.prepare(
+        `UPDATE order_invoices SET draft = ?, updated_at = ?, revision = revision + 1
+         WHERE owner = ? AND order_id = ? AND environment = ? AND revision = ? AND status IN ('draft', 'rejected')`,
+      ).bind(JSON.stringify(form), now, owner, orderId, environment, body.revision).run();
+      if (!updated.meta.changes) throw new InputError('A nota mudou. Reabra o rascunho e revise os dados.', 409);
+    } else {
+      const reference = 'kore' + crypto.randomUUID().replaceAll('-', '');
+      const created = await db.prepare(
+        `INSERT INTO order_invoices (owner, order_id, environment, reference, status, draft, created_at, updated_at)
+         VALUES (?, ?, ?, ?, 'draft', ?, ?, ?) ON CONFLICT (owner, order_id, environment) DO NOTHING`,
+      ).bind(owner, orderId, environment, reference, JSON.stringify(form), now, now).run();
+      if (!created.meta.changes) throw new InputError('Já existe um rascunho para este pedido.', 409);
+      await db.prepare(`UPDATE orders SET fiscal_status = 'draft', updated_at = ? WHERE owner = ? AND id = ?`).bind(now, owner, orderId).run();
+    }
+    await recordFiscalEvent(db, { owner, orderId, environment, eventType: 'draft_saved', status: 'draft' });
+  } else if (body?.action === 'send' && row) {
+    if (!configured || environment !== settings.environment) {
+      throw new InputError('Configure o emissor neste ambiente para autorizar a NF-e.', 409);
+    }
+    if (!editable.has(row.status)) throw new InputError('Esta nota já foi enviada ou autorizada.', 409);
+    if (!orderPaid.has(order.paymentStatus)) throw new InputError('Confirme o pagamento do pedido primeiro.', 409);
+    if (body.revision !== row.revision) throw new InputError('A nota mudou. Reabra e revise o rascunho.', 409);
+
+    const payload = buildNfePayload(JSON.parse(row.draft), orderItems, creds, environment);
+    const lock = await db.prepare(
+      `UPDATE order_invoices SET status = 'sending', issuer = ?, message = NULL, updated_at = ?, revision = revision + 1
+       WHERE owner = ? AND order_id = ? AND environment = ? AND revision = ? AND status IN ('draft', 'rejected')`,
+    ).bind(creds.issuer, now, owner, orderId, environment, row.revision).run();
+    if (!lock.meta.changes) throw new InputError('A nota já está sendo processada. Atualize o status.', 409);
+    await db.prepare(`UPDATE orders SET fiscal_status = 'sending', updated_at = ? WHERE owner = ? AND id = ?`).bind(now, owner, orderId).run();
+
+    const locked = { ...row, status: 'sending', updated_at: now, revision: row.revision + 1 };
+    let response;
+    try {
+      response = await provider(creds, '/v2/nfe?ref=' + locked.reference, payload, 'POST');
+    } catch {
+      response = Response.json({ mensagem: 'Conexão interrompida. Consulte o status antes de reenviar.' }, { status: 502 });
+    }
+    await applyOrderProvider(db, env, locked, { ...order, customer_name: order.customerName, customer_email: order.customerEmail }, response, true, mode);
+  } else if (body?.action === 'refresh' && row && (submitted.has(row.status) || row.issuer)) {
+    if (!configured) throw new InputError('Configure o emissor para consultar esta nota.', 409);
+    if (row.status === 'sending' && Date.now() - Date.parse(row.updated_at) < 15000) {
+      throw new InputError('O envio está em andamento. Consulte novamente em instantes.', 409);
+    }
+    let response;
+    try { response = await provider(creds, '/v2/nfe/' + row.reference); }
+    catch { throw new InputError('Não foi possível consultar o emissor agora.', 502); }
+    await applyOrderProvider(db, env, row, { ...order, customer_name: order.customerName, customer_email: order.customerEmail }, response, false, mode);
+  } else if (body?.action === 'cancel' && row && row.status === 'authorized') {
+    if (!configured) throw new InputError('Configure o emissor para cancelar esta nota.', 409);
+    const justificativa = str(body.justificativa, 'justificativa de cancelamento', 255, true);
+    if (justificativa.length < 15) throw new InputError('A justificativa fiscal deve ter pelo menos 15 caracteres.');
+    let response;
+    try { response = await provider(creds, '/v2/nfe/' + row.reference, { justificativa }, 'DELETE'); }
+    catch { throw new InputError('Não foi possível cancelar a nota no emissor agora.', 502); }
+    const parsed = await response.json().catch(() => ({}));
+    if (!response.ok && parsed?.status !== 'cancelado') {
+      throw new InputError(parsed?.mensagem || 'O emissor recusou o cancelamento da NF-e.', 422);
+    }
+    await db.batch([
+      db.prepare(`UPDATE order_invoices SET status = 'cancelled', message = ?, revision = revision + 1, updated_at = ? WHERE owner = ? AND order_id = ? AND environment = ?`)
+        .bind(justificativa, now, owner, orderId, environment),
+      db.prepare(`UPDATE orders SET fiscal_status = 'cancelled', updated_at = ? WHERE owner = ? AND id = ?`).bind(now, owner, orderId),
+    ]);
+    await recordFiscalEvent(db, { owner, orderId, environment, eventType: 'cancelled', status: 'cancelled', message: justificativa });
+  } else {
+    throw new InputError('Ação fiscal indisponível.', 409);
+  }
+
+  return output(await loadOrderInvoice());
+}
+
+export async function downloadOrderInvoiceForCustomer(db, env, owner, orderNumber, customerId, file) {
+  if (file !== 'xml' && file !== 'danfe') throw new InputError('Arquivo fiscal inválido.');
+  const order = await db.prepare('SELECT id FROM orders WHERE owner = ? AND number = ? AND customer_id = ?')
+    .bind(owner, orderNumber, customerId).first();
+  if (!order) throw new InputError('Pedido não encontrado.', 404);
+  const row = await db.prepare(
+    `SELECT * FROM order_invoices WHERE owner = ? AND order_id = ? AND status = 'authorized' ORDER BY updated_at DESC LIMIT 1`,
+  ).bind(owner, order.id).first();
+  if (!row) throw new InputError('Nota fiscal autorizada não encontrada para este pedido.', 404);
+  const creds = config(env, row.environment);
+  if (!creds.ready) throw new InputError('Documento indisponível no momento.', 503);
+  return download(row, creds, file);
 }

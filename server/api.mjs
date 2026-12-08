@@ -4,6 +4,11 @@ import { id, InputError, str } from './input.mjs';
 import { importQueries, importQuotes } from './imports.mjs';
 import { fiscalInfo, handleInvoice, invoiceSummaries } from './invoices.mjs';
 import { handleAdminImage } from './store.mjs';
+import { handleOrgAdmin, recordAudit, requirePermission, resolveAdminContext } from './workspace.mjs';
+import { handleAdminOrdersApi, loadOrdersWorkspace } from './orders.mjs';
+import { handleAdminFinance, paymentConfig } from './payments.mjs';
+import { handleAdminShipment, logisticsConfig } from './logistics.mjs';
+import { notificationConfigured } from './notifications.mjs';
 
 const supplierStatuses = new Set(['active', 'inactive']);
 const saleStatuses = new Set(['received', 'paid', 'ordered', 'shipped', 'delivered', 'cancelled']);
@@ -44,7 +49,10 @@ async function snapshot(db, owner, range) {
       FROM suppliers WHERE owner = ? ORDER BY name COLLATE NOCASE`, owner),
     query(db, `SELECT id, name, sku, category, sale_price AS salePrice, status, description_short AS descriptionShort,
       description, manufacturer, manufacturer_code AS manufacturerCode, slug, image_key AS imageKey,
-      own_stock AS ownStock, store_enabled AS storeEnabled, store_featured AS storeFeatured
+      own_stock AS ownStock, reserved_stock AS reservedStock, min_stock AS minStock,
+      weight_grams AS weightGrams, length_cm AS lengthCm, width_cm AS widthCm, height_cm AS heightCm,
+      ncm, cfop_default AS cfopDefault, origin_code AS originCode, allow_supplier_checkout AS allowSupplierCheckout,
+      store_enabled AS storeEnabled, store_featured AS storeFeatured
       FROM products WHERE owner = ? ORDER BY name COLLATE NOCASE`, owner),
     query(db, `SELECT o.product_id AS productId, o.supplier_id AS supplierId, p.amount, p.stock,
       p.observed_day AS day, p.created_at AS recordedAt
@@ -176,6 +184,15 @@ async function extendedProductMutation(db, owner, form, requestId, edit, now) {
   const manufacturer = str(form.manufacturer, 'a marca da peça', 100);
   const manufacturerCode = str(form.manufacturerCode, 'o código do fabricante', 90);
   const ownStock = integer(form.ownStock ?? 0, 'o estoque próprio', { max: 9999999 });
+  const minStock = integer(form.minStock ?? 0, 'o estoque mínimo', { max: 9999999 });
+  const weightGrams = integer(form.weightGrams ?? 500, 'o peso em gramas', { min: 0, max: 500000 });
+  const lengthCm = integer(form.lengthCm ?? 20, 'o comprimento', { min: 0, max: 300 });
+  const widthCm = integer(form.widthCm ?? 15, 'a largura', { min: 0, max: 300 });
+  const heightCm = integer(form.heightCm ?? 10, 'a altura', { min: 0, max: 300 });
+  const ncm = str(form.ncm, 'o NCM', 8).replace(/\D/g, '');
+  const cfopDefault = str(form.cfopDefault, 'o CFOP padrão', 4).replace(/\D/g, '');
+  const originCode = ['0', '1', '2', '3', '4', '5', '6', '7', '8'].includes(String(form.originCode || '0')) ? String(form.originCode || '0') : '0';
+  const allowSupplierCheckout = form.allowSupplierCheckout === true ? 1 : 0;
   const storeEnabled = form.storeEnabled === true ? 1 : 0;
   const storeFeatured = form.storeFeatured == null && edit ? null : Number(form.storeFeatured === true);
   const oemCodes = Array.isArray(form.oemCodes) ? form.oemCodes : [];
@@ -201,22 +218,32 @@ async function extendedProductMutation(db, owner, form, requestId, edit, now) {
   }
   let slug = productSlug(details[0], details[1]) + '-' + crypto.randomUUID();
   if (edit) {
-    const existing = await query(db, 'SELECT slug FROM products WHERE owner = ? AND id = ?', owner, productId).first();
+    const existing = await query(db, 'SELECT slug, reserved_stock AS reservedStock FROM products WHERE owner = ? AND id = ?', owner, productId).first();
     if (!existing) throw new InputError('Produto não encontrado.', 404);
+    if (ownStock < (existing.reservedStock || 0)) {
+      throw new InputError(`Há ${existing.reservedStock} unidade(s) reservada(s) em pedidos ativos. O estoque próprio não pode ficar abaixo da reserva.`, 409);
+    }
     slug = existing.slug || slug;
   }
   const statements = edit ? [
     query(db, `UPDATE products SET name = ?, sku = ?, category = ?, sale_price = ?, status = ?,
-      description_short = ?, description = ?, manufacturer = ?, manufacturer_code = ?, own_stock = ?, store_enabled = ?, store_featured = COALESCE(?, store_featured), slug = ?
+      description_short = ?, description = ?, manufacturer = ?, manufacturer_code = ?, own_stock = ?,
+      min_stock = ?, weight_grams = ?, length_cm = ?, width_cm = ?, height_cm = ?, ncm = ?, cfop_default = ?, origin_code = ?, allow_supplier_checkout = ?,
+      store_enabled = ?, store_featured = COALESCE(?, store_featured), slug = ?
       WHERE owner = ? AND id = ?`, ...details, descriptionShort, description, manufacturer, manufacturerCode,
-      ownStock, storeEnabled, storeFeatured, slug, owner, productId),
+      ownStock, minStock, weightGrams, lengthCm, widthCm, heightCm, ncm, cfopDefault, originCode, allowSupplierCheckout,
+      storeEnabled, storeFeatured, slug, owner, productId),
     query(db, 'DELETE FROM product_oems WHERE owner = ? AND product_id = ?', owner, productId),
     query(db, 'DELETE FROM product_fitments WHERE owner = ? AND product_id = ?', owner, productId),
   ] : [
     query(db, `INSERT INTO products (owner, id, name, sku, category, sale_price, status, created_at,
-      description_short, description, manufacturer, manufacturer_code, own_stock, store_enabled, store_featured, slug)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-      owner, productId, ...details, now, descriptionShort, description, manufacturer, manufacturerCode, ownStock, storeEnabled, storeFeatured, slug),
+      description_short, description, manufacturer, manufacturer_code, own_stock,
+      min_stock, weight_grams, length_cm, width_cm, height_cm, ncm, cfop_default, origin_code, allow_supplier_checkout,
+      store_enabled, store_featured, slug)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      owner, productId, ...details, now, descriptionShort, description, manufacturer, manufacturerCode, ownStock,
+      minStock, weightGrams, lengthCm, widthCm, heightCm, ncm, cfopDefault, originCode, allowSupplierCheckout,
+      storeEnabled, storeFeatured, slug),
   ];
   for (const code of checkedOems) statements.push(query(db,
     'INSERT INTO product_oems (owner, product_id, code) VALUES (?, ?, ?)', owner, productId, code));
@@ -253,10 +280,11 @@ async function newSale(db, owner, form, requestId, now) {
     pastDay(form.day, 'venda'), now).run();
 }
 
-async function mutate(db, owner, body) {
+async function mutate(db, ctx, body) {
   if (!body || typeof body !== 'object' || !body.data || typeof body.data !== 'object') {
     throw new InputError('Dados do formulário inválidos.');
   }
+  const owner = ctx.owner;
   const requestId = id(body.requestId);
   const form = body.data;
   const now = new Date().toISOString();
@@ -264,19 +292,28 @@ async function mutate(db, owner, body) {
   switch (body.action) {
     case 'supplier.create':
     case 'supplier.update':
-      return supplierMutation(db, owner, form, requestId, body.action === 'supplier.update', now);
+      requirePermission(ctx, 'suppliers.write');
+      await supplierMutation(db, owner, form, requestId, body.action === 'supplier.update', now);
+      return recordAudit(db, ctx, body.action, 'supplier', body.action === 'supplier.update' ? form.id : requestId, { name: form.name }, requestId);
     case 'product.create':
     case 'product.update':
-      return extendedProductMutation(db, owner, form, requestId, body.action === 'product.update', now);
+      requirePermission(ctx, 'products.write');
+      await extendedProductMutation(db, owner, form, requestId, body.action === 'product.update', now);
+      return recordAudit(db, ctx, body.action, 'product', body.action === 'product.update' ? form.id : requestId, { sku: form.sku }, requestId);
     case 'price.record':
-      return db.batch(priceStatements(db, owner, id(form.productId), id(form.supplierId), requestId, form, now));
+      requirePermission(ctx, 'prices.write');
+      await db.batch(priceStatements(db, owner, id(form.productId), id(form.supplierId), requestId, form, now));
+      return recordAudit(db, ctx, 'price.record', 'offer', `${form.productId}:${form.supplierId}`, { amount: form.amount }, requestId);
     case 'sale.create':
-      return newSale(db, owner, form, requestId, now);
+      requirePermission(ctx, 'orders.write');
+      await newSale(db, owner, form, requestId, now);
+      return recordAudit(db, ctx, 'sale.create', 'sale', requestId, { productId: form.productId }, requestId);
     case 'sale.update': {
+      requirePermission(ctx, 'orders.write');
       const result = await query(db, 'UPDATE sales SET status = ?, tracking = ? WHERE owner = ? AND id = ?',
         checkedStatus(form.status, saleStatuses), str(form.tracking, 'Código de rastreio', 100), owner, id(form.id)).run();
       if (!result.meta.changes) throw new InputError('Pedido não encontrado.', 404);
-      return;
+      return recordAudit(db, ctx, 'sale.update', 'sale', form.id, { status: form.status }, requestId);
     }
     default:
       throw new InputError('Operação inválida.');
@@ -292,22 +329,66 @@ export async function handleApi(request, env) {
   const url = new URL(request.url);
   try {
     const mode = url.searchParams.get('mode') || 'live';
-    const keys = { live: 'live', demo: 'demo-motos', 'demo-legacy': 'demo' };
-    if (!Object.hasOwn(keys, mode)) throw new InputError('Ambiente inválido.');
-    const owner = JSON.stringify([identity, keys[mode]]);
+    const ctx = await resolveAdminContext(request, env, db, mode);
+    const owner = ctx.owner;
     if (mode === 'demo') await ensureDemo(db, owner);
-    if (url.pathname === '/api/product-image') return await handleAdminImage(request, env, owner);
-    if (url.pathname === '/api/invoices') return await handleInvoice(request, env, owner, mode);
-    if (url.pathname === '/api/imports') return Response.json(await importQuotes(request, db, owner), { headers: noStore });
+
+    if (url.pathname === '/api/product-image') {
+      if (request.method !== 'GET') requirePermission(ctx, 'products.write');
+      return await handleAdminImage(request, env, owner);
+    }
+    if (url.pathname === '/api/invoices') {
+      requirePermission(ctx, request.method === 'GET' ? 'fiscal.read' : 'fiscal.write');
+      return await handleInvoice(request, env, owner, mode);
+    }
+    if (url.pathname === '/api/imports') {
+      requirePermission(ctx, 'imports.write');
+      const imported = await importQuotes(request, db, owner);
+      await recordAudit(db, ctx, 'import.quotes', 'sheet_import', imported.id, { count: imported.count });
+      return Response.json(imported, { headers: noStore });
+    }
+    if (url.pathname === '/api/orders') return await handleAdminOrdersApi(request, db, env, ctx);
+    if (url.pathname === '/api/finance') {
+      requirePermission(ctx, request.method === 'GET' ? 'payments.read' : 'payments.write');
+      return await handleAdminFinance(request, db, env, ctx);
+    }
+    if (url.pathname === '/api/shipments') {
+      requirePermission(ctx, request.method === 'GET' ? 'logistics.read' : 'logistics.write');
+      return await handleAdminShipment(request, db, env, ctx);
+    }
+    if (url.pathname === '/api/org') return await handleOrgAdmin(request, db, ctx);
+
     if (request.method === 'GET') {
+      requirePermission(ctx, 'workspace.read');
       if (url.pathname === '/api/history') return Response.json(await priceHistory(db, owner, url), { headers: noStore });
       const range = reportRange(url.searchParams);
-      const [data, legacy] = await Promise.all([
+      const [data, ordersData, legacy] = await Promise.all([
         snapshot(db, owner, range),
+        loadOrdersWorkspace(db, owner),
         query(db, 'SELECT 1 FROM workspaces WHERE owner = ?', JSON.stringify([identity, 'demo'])).first(),
       ]);
-      return Response.json({ ...data, legacyDemo: Boolean(legacy), fiscal: fiscalInfo(env, mode),
-        ...(mode === 'live' ? { storeOwner: owner } : {}) }, { headers: noStore });
+      return Response.json({
+        ...data,
+        ...ordersData,
+        legacyDemo: Boolean(legacy),
+        fiscal: fiscalInfo(env, mode),
+        integrations: {
+          payments: { provider: paymentConfig(env, ctx.isDemo).provider, configured: paymentConfig(env, ctx.isDemo).configured },
+          logistics: logisticsConfig(env),
+          notifications: notificationConfigured(env),
+        },
+        user: {
+          userId: ctx.userId,
+          identity: ctx.identity,
+          email: ctx.email,
+          name: ctx.name,
+          role: ctx.role,
+          permissions: ctx.permissions,
+          orgId: ctx.orgId,
+          orgName: ctx.orgName,
+        },
+        ...(mode === 'live' ? { storeOwner: owner } : {}),
+      }, { headers: noStore });
     }
     if (request.method === 'POST' && url.pathname === '/api/workspace') {
       if (request.headers.get('sec-fetch-site') === 'cross-site' ||
@@ -315,10 +396,10 @@ export async function handleApi(request, env) {
         throw new InputError('Requisição inválida.', 415);
       }
       const raw = await request.text();
-      if (raw.length > 16384) throw new InputError('O formulário excedeu o tamanho permitido.', 413);
+      if (raw.length > 24576) throw new InputError('O formulário excedeu o tamanho permitido.', 413);
       let body;
       try { body = JSON.parse(raw); } catch { throw new InputError('Dados do formulário inválidos.'); }
-      await mutate(db, owner, body);
+      await mutate(db, ctx, body);
       return Response.json({ ok: true }, { headers: noStore });
     }
     throw new InputError('Método indisponível.', 405);

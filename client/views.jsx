@@ -1,9 +1,10 @@
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import { publicDemo } from './api-client.mjs';
-import { Activity, Building2, Database, Download, FileText, FlaskConical, Package, Pencil, Plus, ShoppingBag, Tag as TagIcon } from 'lucide-react';
+import { Activity, Building2, CreditCard, Database, Download, FileText, FlaskConical, Layers, Mail, Package, Pencil, Plus, ShieldCheck, ShoppingBag, Tag as TagIcon, Truck, Users } from 'lucide-react';
 import {
-  ChangesTable, DataTable, Empty, FilterInput, PageHeading, PeriodSelect, ProductMark, SelectControl, Tag,
+  ChangesTable, DataTable, Empty, FilterInput, InlineError, PageHeading, PeriodSelect, ProductMark, SelectControl, Tag,
 } from './components.jsx';
+import { apiFetch } from './api-client.mjs';
 import { invoiceStatus } from './invoice-model.mjs';
 import {
   dayLabel, financials, formatInt, money, normalize, percent, priceDirection, quantityLabel, saleStatus, shiftDay, today,
@@ -102,11 +103,18 @@ export function Products({ data, open }) {
                 {offers.length > 1 && <small>{quantityLabel(offers.length, 'oferta', 'ofertas')}</small>}</div> : '—'}</td>
               <td className="numeric">{money(best?.amount)}</td>
               <td className="numeric cell-strong">{money(product.salePrice)}</td>
-              <td className="numeric">{product.ownStock}</td>
+              <td className="numeric">
+                <div className="record-text" style={{ alignItems: 'flex-end' }}>
+                  <span>{product.ownStock}</span>
+                  {(product.reservedStock || 0) > 0 && <small>{product.reservedStock} res.</small>}
+                </div>
+              </td>
               <td><Tag tone={product.storeEnabled && product.status === 'active' ? 'green' : 'neutral'}>
                 {product.storeEnabled && product.status === 'active' ? 'Publicado' : 'Rascunho'}</Tag></td>
               <td><Tag tone={product.status === 'active' ? 'green' : 'neutral'} dot>{product.status === 'active' ? 'Ativo' : 'Inativo'}</Tag></td>
               <td className="end"><div className="row-actions">
+                <button className="icon-button" onClick={() => open('stock', product)}
+                  aria-label={'Ajustar estoque de ' + product.name} title="Ajustar estoque próprio"><Layers size={16}/></button>
                 <button className="icon-button" onClick={() => open('price', { productId: product.id, supplierId: best?.supplierId })}
                   aria-label={'Registrar preço de ' + product.name} title="Registrar preço"><TagIcon size={16}/></button>
                 <button className="icon-button" onClick={() => open('product', product)} aria-label={'Editar ' + product.name} title="Editar"><Pencil size={16}/></button>
@@ -258,7 +266,43 @@ export function Sales({ data, open }) {
   </>;
 }
 
-export function Settings({ mode, changeMode, fiscal, legacyDemo }) {
+export function Settings({ mode, changeMode, fiscal, legacyDemo, integrations, user }) {
+  const [orgData, setOrgData] = useState(null);
+  const [orgError, setOrgError] = useState('');
+  const [inviteEmail, setInviteEmail] = useState('');
+  const [inviteIdentity, setInviteIdentity] = useState('');
+  const [inviteRole, setInviteRole] = useState('operations');
+  const [busy, setBusy] = useState(false);
+  const [rev, setRev] = useState(0);
+
+  useEffect(() => {
+    if (publicDemo || mode !== 'live') { setOrgData(null); return; }
+    const ctrl = new AbortController();
+    apiFetch('/api/org?mode=live', { signal: ctrl.signal })
+      .then(async res => {
+        const json = await res.json();
+        if (!res.ok) throw new Error(json.error);
+        setOrgData(json);
+        setOrgError('');
+      })
+      .catch(err => { if (!ctrl.signal.aborted) setOrgError(err.message); });
+    return () => ctrl.abort();
+  }, [mode, rev]);
+
+  async function orgAction(body) {
+    setBusy(true); setOrgError('');
+    try {
+      const res = await apiFetch('/api/org?mode=live', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body),
+      });
+      const json = await res.json();
+      if (!res.ok) throw new Error(json.error || 'Erro ao atualizar organização.');
+      setRev(v => v + 1);
+      setInviteEmail(''); setInviteIdentity('');
+    } catch (err) { setOrgError(err.message); }
+    finally { setBusy(false); }
+  }
+
   if (publicDemo) return <>
     <PageHeading title="Configurações"/>
     <section className="panel settings-panel">
@@ -267,14 +311,16 @@ export function Settings({ mode, changeMode, fiscal, legacyDemo }) {
       </div></div>
     </section>
   </>;
+  const isOwner = user?.role === 'owner';
+
   return <>
-    <PageHeading title="Configurações" subtitle="Gerencie o ambiente de trabalho da sua conta"/>
+    <PageHeading title="Configurações" subtitle="Gerencie o ambiente de trabalho, equipe e integrações da empresa"/>
     <section className="panel settings-panel">
       <div className="panel-header"><div><h2>Ambiente de trabalho</h2><p>Cada ambiente tem cadastros, preços e vendas separados.</p></div></div>
       <div className="settings-options">
         {[
           ['demo', FlaskConical, 'Demonstração', 'Explore os fornecedores, as peças de moto e as vendas fictícias.'],
-          ['live', Database, 'Minha operação', 'Cadastre os dados reais da sua operação.'],
+          ['live', Database, 'Minha operação', 'Cadastre os dados reais da sua operação comercial compartilhada.'],
           ...(legacyDemo ? [['demo-legacy', FlaskConical, 'Demonstração anterior', 'Acesse os cadastros da primeira demonstração.']] : []),
         ].map(([value, Icon, label, description]) => <div className="settings-option" key={value}>
           <span className="row-mark tone-violet"><Icon size={18}/></span>
@@ -284,15 +330,97 @@ export function Settings({ mode, changeMode, fiscal, legacyDemo }) {
         </div>)}
       </div>
     </section>
+
+    {mode === 'live' && orgData && <section className="panel settings-panel">
+      <div className="panel-header">
+        <div>
+          <h2>Organização e equipe ({orgData.organization?.name})</h2>
+          <p>Workspace compartilhado entre colaboradores autorizados pelo Cloudflare Access. Seu papel atual: <strong>{orgData.roles?.[user?.role] || user?.role}</strong>.</p>
+        </div>
+      </div>
+      <InlineError message={orgError}/>
+      {orgData.organization?.workspaceOwner && (
+        <p className="view-note">Identificador do workspace para <code>KORE_STORE_OWNER</code>: <code>{orgData.organization.workspaceOwner}</code></p>
+      )}
+      <DataTable label="Membros da equipe" headers={['Colaborador', 'Identidade', 'Papel', 'Situação', 'Ação']}>
+        {(orgData.members || []).map(m => (
+          <tr key={m.userId}>
+            <td><div className="record-text"><strong>{m.name || m.email || m.identity}</strong>{m.email && <small>{m.email}</small>}</div></td>
+            <td className="muted" style={{ fontSize: '.8rem' }}>{m.identity}</td>
+            <td>{isOwner ? (
+              <SelectControl label="Papel" value={m.role} disabled={busy} onChange={e => orgAction({ action: 'member.update', userId: m.userId, role: e.target.value, status: m.status })}>
+                {Object.entries(orgData.roles || {}).map(([rk, rlabel]) => <option key={rk} value={rk}>{rlabel}</option>)}
+              </SelectControl>
+            ) : (orgData.roles?.[m.role] || m.role)}</td>
+            <td><Tag tone={m.status === 'active' ? 'green' : 'neutral'}>{m.status === 'active' ? 'Ativo' : 'Inativo'}</Tag></td>
+            <td>{isOwner && m.userId !== user?.userId && (
+              <button className="button button-secondary" disabled={busy} onClick={() => orgAction({
+                action: 'member.update', userId: m.userId, role: m.role, status: m.status === 'active' ? 'inactive' : 'active',
+              })}>{m.status === 'active' ? 'Desativar' : 'Reativar'}</button>
+            )}</td>
+          </tr>
+        ))}
+      </DataTable>
+
+      {isOwner && <form className="field-row" style={{ marginTop: 14, alignItems: 'end' }} onSubmit={e => {
+        e.preventDefault();
+        orgAction({ action: 'member.invite', email: inviteEmail, identity: inviteIdentity, role: inviteRole });
+      }}>
+        <label className="form-field"><span>E-mail do colaborador (Cloudflare Access)</span><input type="email" value={inviteEmail} onChange={e => setInviteEmail(e.target.value)} placeholder="colaborador@empresa.com"/></label>
+        <label className="form-field"><span>Ou identidade Access (opcional)</span><input value={inviteIdentity} onChange={e => setInviteIdentity(e.target.value)} placeholder="cloudflare:uuid"/></label>
+        <label className="form-field"><span>Papel</span>
+          <SelectControl value={inviteRole} onChange={e => setInviteRole(e.target.value)}>
+            {Object.entries(orgData.roles || {}).map(([rk, rlabel]) => <option key={rk} value={rk}>{rlabel}</option>)}
+          </SelectControl>
+        </label>
+        <button type="submit" className="button button-primary" disabled={busy}><Users size={16}/>Convidar</button>
+      </form>}
+
+      {(orgData.invites || []).length > 0 && <div style={{ marginTop: 12 }}>
+        <h3>Convites pendentes</h3>
+        <ul className="timeline-list">
+          {orgData.invites.map(inv => (
+            <li key={inv.id}>{inv.email || inv.identity} · <strong>{orgData.roles?.[inv.role] || inv.role}</strong>
+              {isOwner && <button className="text-button" style={{ marginLeft: 10 }} onClick={() => orgAction({ action: 'member.revokeInvite', inviteId: inv.id })}>Revogar</button>}
+            </li>
+          ))}
+        </ul>
+      </div>}
+
+      {(orgData.auditLogs || []).length > 0 && <details style={{ marginTop: 16 }}>
+        <summary style={{ cursor: 'pointer', fontWeight: 650 }}>Trilha de auditoria recente ({orgData.auditLogs.length} registros)</summary>
+        <DataTable label="Auditoria" headers={['Data', 'Ator', 'Papel', 'Ação', 'Recurso']}>
+          {orgData.auditLogs.slice(0, 25).map(a => (
+            <tr key={a.id}>
+              <td className="no-wrap">{a.createdAt.slice(0, 19).replace('T', ' ')}</td>
+              <td>{a.actorIdentity}</td>
+              <td>{orgData.roles?.[a.actorRole] || a.actorRole}</td>
+              <td><strong>{a.action}</strong></td>
+              <td>{a.resourceType} {a.resourceId}</td>
+            </tr>
+          ))}
+        </DataTable>
+      </details>}
+    </section>}
+
     <section className="panel settings-panel">
-      <div className="panel-header"><div><h2>Integrações</h2></div></div>
+      <div className="panel-header"><div><h2>Integrações comerciais</h2></div></div>
       <div className="settings-options">
-        <div className="settings-option"><span className="row-mark tone-blue"><Activity size={18}/></span>
-          <div><strong>Coleta automática de preços</strong><p>Importe CSV ou XLSX com código e preço de compra. A leitura agendada depende da origem da planilha.</p></div>
-          <a className="button button-secondary" href="#importacoes">Importar planilha</a></div>
+        <div className="settings-option"><span className="row-mark tone-blue"><CreditCard size={18}/></span>
+          <div><strong>Pagamentos ({integrations?.payments?.provider || 'não configurado'})</strong><p>Pix, cartão tokenizado/checkout hospedado, webhooks assinados e conciliação.</p></div>
+          <Tag tone={integrations?.payments?.configured ? 'green' : 'amber'}>{integrations?.payments?.configured ? 'Configurado' : 'Pendente'}</Tag></div>
         <div className="settings-option"><span className="row-mark tone-blue"><FileText size={18}/></span>
-          <div><strong>Emissão de NF-e via Focus NFe</strong><p>Definições de tributação e documentos do emitente são configurados com a contabilidade.</p></div>
+          <div><strong>Emissão de NF-e via Focus NFe</strong><p>Suporta pedidos com múltiplos itens em homologação ou produção.</p></div>
           <Tag tone={fiscal?.configured ? 'green' : 'neutral'}>{fiscal?.configured ? 'Emissor configurado' : 'Configuração pendente'}</Tag></div>
+        <div className="settings-option"><span className="row-mark tone-blue"><Truck size={18}/></span>
+          <div><strong>Logística e frete ({integrations?.logistics?.carrierProvider || 'manual'})</strong><p>Cotação por CEP via Melhor Envio, retirada ou frete manual assistido.</p></div>
+          <Tag tone={integrations?.logistics?.carrierConfigured ? 'green' : 'neutral'}>{integrations?.logistics?.carrierConfigured ? 'Transportadora ativa' : 'Modo manual / retirada'}</Tag></div>
+        <div className="settings-option"><span className="row-mark tone-blue"><Mail size={18}/></span>
+          <div><strong>E-mail transacional ({integrations?.notifications?.provider || 'sandbox'})</strong><p>Verificação de conta, recuperação de senha e atualizações de pedidos.</p></div>
+          <Tag tone={integrations?.notifications?.configured ? 'green' : 'neutral'}>{integrations?.notifications?.configured ? 'Provedor ativo' : 'Sandbox local'}</Tag></div>
+        <div className="settings-option"><span className="row-mark tone-blue"><Activity size={18}/></span>
+          <div><strong>Importação de fornecedores</strong><p>Importe CSV ou XLSX com código e preço de compra e memorize colunas.</p></div>
+          <a className="button button-secondary" href="#importacoes">Importar planilha</a></div>
       </div>
     </section>
   </>;

@@ -18,16 +18,35 @@ function Field({ name, label, value, options, limit, numeric, rows, type, onChan
   </label>;
 }
 
-function DraftFields({ draft, sale, isProduction }) {
+function DraftFields({ draft, sale, order, isProduction }) {
   const [method, setMethod] = useState(draft.payment || '');
   const [integrated, setIntegrated] = useState(draft.paymentIntegration || '');
   const card = ['03', '04'].includes(method);
-  const field = (name, label, extra = {}) => <Field name={name} label={label} value={draft[name]} {...extra}/>;
+  const target = order || sale;
+  const addr = order?.shippingAddress || {};
+  const defaultValues = {
+    name: draft.name ?? (order ? order.customerName : sale.customer),
+    document: draft.document ?? (order?.customerCpf || ''),
+    email: draft.email ?? (order?.customerEmail || ''),
+    street: draft.street ?? (addr.street || ''),
+    number: draft.number ?? (addr.number || ''),
+    district: draft.district ?? (addr.district || ''),
+    city: draft.city ?? (addr.city || ''),
+    state: draft.state ?? (addr.state || ''),
+    zipcode: draft.zipcode ?? (addr.zipcode || ''),
+    freight: draft.freight ?? moneyInput(order ? order.freight : 0),
+    total: draft.total ?? moneyInput(order ? order.total : sale.unitPrice * sale.quantity),
+    ncm: draft.ncm ?? (order?.items?.[0]?.ncm || ''),
+    cfop: draft.cfop ?? (order?.items?.[0]?.cfop || '5102'),
+    origin: draft.origin ?? (order?.items?.[0]?.origin || '0'),
+    unit: draft.unit ?? 'UN',
+  };
+  const field = (name, label, extra = {}) => <Field name={name} label={label} value={draft[name] ?? defaultValues[name]} {...extra}/>;
   return <>
     <section className="invoice-fields">
       <h3>Destinatário</h3>
       <div className="field-row">
-        {field('name', 'Nome ou razão social', { limit: 60, value: draft.name ?? sale.customer })}
+        {field('name', 'Nome ou razão social', { limit: 60 })}
         {field('document', 'CPF ou CNPJ', { limit: 22, numeric: 'numeric' })}
       </div>
       {isProduction && field('email', 'E-mail para enviar XML e DANFE (opcional)', { limit: 60, type: 'email' })}
@@ -65,17 +84,17 @@ function DraftFields({ draft, sale, isProduction }) {
       </div>}
       <div className="field-row">
         {field('freightMode', 'Modalidade do frete', { options: { '0': 'Contratação pelo emitente', '1': 'Contratação pelo destinatário', '2': 'Contratação por terceiros', '3': 'Transporte próprio do emitente', '4': 'Transporte próprio do destinatário', '9': 'Sem frete' } })}
-        {field('freight', 'Frete cobrado na nota (R$)', { numeric: 'decimal', limit: 16, value: draft.freight ?? '0,00' })}
+        {field('freight', 'Frete cobrado na nota (R$)', { numeric: 'decimal', limit: 16 })}
       </div>
-      {field('total', 'Valor total fiscal (R$)', { numeric: 'decimal', limit: 16, value: draft.total ?? moneyInput(sale.unitPrice * sale.quantity) })}
+      {field('total', 'Valor total fiscal (R$)', { numeric: 'decimal', limit: 16 })}
     </section>
     <section className="invoice-fields">
-      <h3>Classificação da peça</h3>
+      <h3>{order ? `Classificação fiscal padrão (${order.items?.length || 0} item(ns))` : 'Classificação da peça'}</h3>
       <div className="field-row">
-        {field('ncm', 'NCM', { numeric: 'numeric', limit: 8 })}{field('cfop', 'CFOP', { numeric: 'numeric', limit: 4 })}
+        {field('ncm', 'NCM padrão', { numeric: 'numeric', limit: 8 })}{field('cfop', 'CFOP padrão', { numeric: 'numeric', limit: 4 })}
       </div>
       <div className="field-row">
-        {field('unit', 'Unidade comercial', { limit: 6, value: draft.unit ?? 'UN' })}{field('origin', 'Código de origem', { numeric: 'numeric', limit: 1 })}
+        {field('unit', 'Unidade comercial', { limit: 6 })}{field('origin', 'Código de origem padrão', { numeric: 'numeric', limit: 1 })}
       </div>
       <div className="field-row">
         {field('icms', 'CST ou CSOSN do ICMS', { limit: 12 })}{field('pis', 'CST do PIS', { limit: 2, numeric: 'numeric' })}
@@ -83,7 +102,7 @@ function DraftFields({ draft, sale, isProduction }) {
       {field('cofins', 'CST da Cofins', { limit: 2, numeric: 'numeric' })}
       <details className="tax-details">
         <summary>Campos complementares da contabilidade</summary>
-        <p>Informe os campos da API validados pela contabilidade para o item e para os totais da NF-e.</p>
+        <p>Informe os campos da API validados pela contabilidade para os itens e totais da NF-e.</p>
         {field('extraItem', 'Tributos do item (JSON)', { rows: 3, limit: 4000 })}
         {field('extraTotals', 'Totais tributários (JSON)', { rows: 3, limit: 4000 })}
         {field('extraInfo', 'Informações complementares', { rows: 2, limit: 2000 })}
@@ -92,14 +111,17 @@ function DraftFields({ draft, sale, isProduction }) {
   </>;
 }
 
-export function InvoiceDialog({ sale, environment, data, mode, onClose, onChanged }) {
+export function InvoiceDialog({ sale, order, environment, data, mode, onClose, onChanged }) {
   const [payload, setPayload] = useState(null);
   const [busy, setBusy] = useState(false);
   const [dirty, setDirty] = useState(false);
   const [confirm, setConfirm] = useState(false);
+  const [cancelReason, setCancelReason] = useState('');
+  const [showCancel, setShowCancel] = useState(false);
   const [error, setError] = useState('');
   const env = environment || data.fiscal.environment;
-  const endpoint = '/api/invoices?' + new URLSearchParams({ mode, sale: sale.id, env });
+  const queryParams = order ? { mode, order: order.id, env } : { mode, sale: sale.id, env };
+  const endpoint = '/api/invoices?' + new URLSearchParams(queryParams);
   useEffect(() => {
     const abort = new AbortController();
     apiFetch(endpoint, { signal: abort.signal }).then(async response => {
@@ -112,40 +134,46 @@ export function InvoiceDialog({ sale, environment, data, mode, onClose, onChange
 
   const invoice = payload?.invoice;
   const status = invoice ? invoiceStatus[invoice.status] : null;
-  const canEdit = payload && env === data.fiscal.environment && sale.status !== 'cancelled' &&
+  const targetStatus = order ? order.orderStatus : sale.status;
+  const canEdit = payload && env === data.fiscal.environment && targetStatus !== 'cancelled' &&
     (!invoice || ['draft', 'rejected'].includes(invoice.status));
   const mayRefresh = payload?.configured && invoice && ['sending', 'processing', 'authorized', 'rejected'].includes(invoice.status);
   const isProduction = env === 'producao';
-  async function perform(action, draft) {
+  async function perform(action, draft, extra = {}) {
     setBusy(true);
     setError('');
     setConfirm(false);
+    setShowCancel(false);
     try {
       const response = await apiFetch(endpoint, { method: 'POST', headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ action, draft, revision: invoice?.revision }) });
+        body: JSON.stringify({ action, draft, revision: invoice?.revision, ...extra }) });
       const value = await response.json();
       if (!response.ok) throw new Error(value.error);
       setPayload(value);
       setDirty(false);
-      onChanged(action === 'save' ? 'Rascunho salvo' : null);
+      onChanged(action === 'save' ? 'Rascunho salvo' : action === 'cancel' ? 'NF-e cancelada' : null);
     } catch (err) { setError(err.message || 'Não foi possível concluir.'); }
     finally { setBusy(false); }
   }
 
-  return <Dialog title={'NF-e · Pedido ' + sale.number} subtitle={data.byProduct[sale.productId].name + ' · ' + sale.quantity + ' un.'}
+  const subtitle = order
+    ? `${order.items?.length || 0} item(ns) · ${order.customerName}`
+    : `${data.byProduct[sale.productId].name} · ${sale.quantity} un.`;
+
+  return <Dialog title={'NF-e · Pedido ' + (order ? order.number : sale.number)} subtitle={subtitle}
     onClose={onClose} busy={busy} className="wide-dialog invoice-dialog">
     {!payload && !error && <Loading text="Carregando os dados fiscais…"/>}
     {payload && <>
       <div className="invoice-context">
         <div><span>Ambiente fiscal</span><strong>{mode !== 'live' ? 'Demonstração' : fiscalEnvironment[env]}</strong></div>
-        <div><span>Valor das peças</span><strong>{money(sale.quantity * sale.unitPrice)}</strong></div>
+        <div><span>Valor das peças</span><strong>{money(order ? order.subtotal : sale.quantity * sale.unitPrice)}</strong></div>
         {status && <Tag tone={status.tone}>{status.label}</Tag>}
       </div>
       <div className="invoice-notices">
         {mode !== 'live' && <p>Use dados fictícios. Os rascunhos ficam na demonstração.</p>}
         {mode === 'live' && !payload.configured && <p>Configure as credenciais da Focus NFe para solicitar autorização neste ambiente.</p>}
         {mode === 'live' && payload.configured && !payload.canSend && !['sending', 'processing', 'authorized', 'denied', 'cancelled'].includes(invoice?.status) &&
-          <p>O envio fica disponível para vendas com pagamento confirmado no ambiente fiscal ativo.</p>}
+          <p>O envio fica disponível para pedidos com pagamento confirmado no ambiente fiscal ativo.</p>}
         {invoice?.message && <p role="status">{invoice.message}</p>}
         {invoice?.key && <p className="access-key"><span>Chave de acesso</span><strong>{invoice.key}</strong></p>}
         {invoice?.number && <p>Número da NF-e {invoice.number}</p>}
@@ -155,7 +183,7 @@ export function InvoiceDialog({ sale, environment, data, mode, onClose, onChange
       onChange={() => { setDirty(true); setConfirm(false); }}
       onSubmit={event => { event.preventDefault(); if (!busy) perform('save', Object.fromEntries(new FormData(event.currentTarget))); }}>
       <fieldset disabled={busy} className="form-body">
-        <DraftFields draft={invoice?.draft || {}} sale={sale} isProduction={isProduction}/>
+        <DraftFields draft={invoice?.draft || {}} sale={sale} order={order} isProduction={isProduction}/>
       </fieldset>
     </form>}
     <div className="invoice-feedback">
@@ -167,6 +195,17 @@ export function InvoiceDialog({ sale, environment, data, mode, onClose, onChange
         <div><button className="button button-secondary" type="button" onClick={() => setConfirm(false)}>Voltar</button>
           <button className="button button-primary" type="button" onClick={() => perform('send')} disabled={busy}>Confirmar envio</button></div>
       </div>}
+      {showCancel && <div className="confirm-invoice">
+        <strong>Cancelar NF-e autorizada?</strong>
+        <label className="form-field" style={{ marginTop: 8 }}><span>Justificativa (mín. 15 caracteres)</span>
+          <input value={cancelReason} onChange={e => setCancelReason(e.target.value)} minLength={15} maxLength={255}/>
+        </label>
+        <div style={{ marginTop: 8 }}>
+          <button className="button button-secondary" type="button" onClick={() => setShowCancel(false)}>Voltar</button>
+          <button className="button button-primary" type="button" disabled={busy || cancelReason.trim().length < 15}
+            onClick={() => perform('cancel', undefined, { justificativa: cancelReason })}>Confirmar cancelamento</button>
+        </div>
+      </div>}
     </div>
     {payload && <footer className="dialog-footer invoice-footer">
       {busy && <Loader2 size={18} className="spin" aria-label="Processando"/>}
@@ -174,6 +213,7 @@ export function InvoiceDialog({ sale, environment, data, mode, onClose, onChange
       {invoice?.status === 'authorized' && <>
         {invoice.xml && <a className="button button-secondary" href={endpoint + '&file=xml'}><Download size={16}/>XML</a>}
         {invoice.danfe && <a className="button button-primary" href={endpoint + '&file=danfe'}><Download size={16}/>DANFE</a>}
+        {order && payload.configured && <button type="button" className="button button-secondary" onClick={() => setShowCancel(true)}>Cancelar NF-e</button>}
       </>}
       {canEdit && !confirm && <button type="submit" form="invoice-draft" className="button button-secondary" disabled={busy}>
         <Check size={16}/>Salvar rascunho</button>}
@@ -186,39 +226,43 @@ export function InvoiceDialog({ sale, environment, data, mode, onClose, onChange
 export function Invoices({ data, mode, open }) {
   const [search, setSearch] = useState('');
   const [status, setStatus] = useState('');
-  const sales = new Map(data.sales.map(sale => [sale.id, sale]));
-  const invoices = data.invoices.map(invoice => ({ ...invoice, sale: sales.get(invoice.saleId) }));
-  const existing = new Set(invoices.filter(invoice => invoice.environment === data.fiscal.environment).map(invoice => invoice.saleId));
-  const rows = [
-    ...invoices,
-    ...data.sales.filter(sale => sale.status !== 'cancelled' && !existing.has(sale.id))
-      .map(sale => ({ sale, environment: data.fiscal.environment, status: 'none' })),
-  ].filter(item => (!status || status === item.status) && normalize(item.sale.number + ' ' + item.sale.customer).includes(normalize(search)));
+  const ordersById = new Map((data.orders || []).map(o => [o.id, o]));
+  const existingOrderEnv = new Set((data.orderInvoices || []).filter(i => i.environment === data.fiscal.environment).map(i => i.orderId));
+  const orderRows = [
+    ...(data.orderInvoices || []).map(inv => ({ ...inv, order: ordersById.get(inv.orderId) })).filter(item => item.order),
+    ...(data.orders || []).filter(o => o.orderStatus !== 'cancelled' && !existingOrderEnv.has(o.id))
+      .map(order => ({ order, environment: data.fiscal.environment, status: 'none' })),
+  ].filter(item => (!status || status === item.status) &&
+    normalize([item.order.number, item.order.customerName, item.number, item.accessKey].join(' ')).includes(normalize(search)));
 
   return <>
-    <PageHeading title="Notas fiscais" subtitle="Prepare e acompanhe as NF-e vinculadas às vendas"
-      actions={<a className="button button-secondary" href="#vendas">Ver vendas</a>}/>
+    <PageHeading title="Notas fiscais" subtitle="Prepare, transmita e acompanhe NF-e de pedidos multi-item"
+      actions={<a className="button button-secondary" href="#pedidos">Ver pedidos</a>}/>
     <div className="fiscal-banner"><FileText size={21}/><div>
       <strong>{mode !== 'live' ? 'Demonstração' : fiscalEnvironment[data.fiscal.environment]}</strong>
       <p>{mode !== 'live' ? 'Rascunhos de teste ficam separados da operação real.' :
         data.fiscal.configured ? 'Emissor Focus NFe configurado neste ambiente.' : 'Cadastre o emissor e as credenciais da Focus NFe para transmitir notas.'}</p>
     </div></div>
     <section className="panel listing">
-      <div className="list-toolbar"><FilterInput value={search} onChange={setSearch} placeholder="Buscar pedido ou cliente…"/>
+      <div className="list-toolbar"><FilterInput value={search} onChange={setSearch} placeholder="Buscar pedido, cliente, número ou chave…"/>
         <SelectControl label="Status da NF-e" value={status} onChange={event => setStatus(event.target.value)}>
           <option value="">Todos os status</option><option value="none">Sem rascunho</option>
           {Object.entries(invoiceStatus).map(([key, value]) => <option key={key} value={key}>{value.label}</option>)}
         </SelectControl>
       </div>
-      {rows.length ? <Paginated key={search + status} rows={rows} render={records => <DataTable label="NF-e por pedido"
-        headers={['Pedido', 'Cliente', 'Ambiente', 'Situação', 'NF-e', { label: 'Ação', className: 'end' }]}>
-        {records.map(item => <tr key={item.sale.id + item.environment}>
-          <td><strong>{item.sale.number}</strong></td><td>{item.sale.customer}</td><td>{mode !== 'live' ? 'Demonstração' : fiscalEnvironment[item.environment]}</td>
+      {orderRows.length ? <Paginated key={search + status} rows={orderRows} render={records => <DataTable label="NF-e por pedido"
+        headers={['Pedido', 'Cliente', 'Ambiente', 'Situação', 'NF-e', 'Chave de acesso', { label: 'Ação', className: 'end' }]}>
+        {records.map(item => <tr key={item.order.id + item.environment}>
+          <td><strong>{item.order.number}</strong></td>
+          <td>{item.order.customerName}</td>
+          <td>{mode !== 'live' ? 'Demonstração' : fiscalEnvironment[item.environment]}</td>
           <td><Tag tone={invoiceStatus[item.status]?.tone}>{invoiceStatus[item.status]?.label || 'Sem rascunho'}</Tag></td>
-          <td>{item.number || '—'}</td><td className="end"><button className="text-button" onClick={() => open('invoice', item)}>
+          <td>{item.number || '—'}</td>
+          <td className="muted" style={{ fontSize: '.78rem' }}>{item.accessKey || '—'}</td>
+          <td className="end"><button className="text-button" onClick={() => open('invoice', { order: item.order, environment: item.environment })}>
             {item.status === 'none' ? 'Preparar NF-e' : 'Ver nota'}</button></td>
         </tr>)}
-      </DataTable>}/> : <Empty icon={FileText} title="Nenhuma nota encontrada" description="Abra uma venda para preparar a NF-e."/>}
+      </DataTable>}/> : <Empty icon={FileText} title="Nenhuma nota encontrada" description="Abra um pedido para preparar a NF-e."/>}
     </section>
   </>;
 }

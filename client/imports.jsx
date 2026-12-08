@@ -19,23 +19,31 @@ function ColumnSelect({ column, label, headers, mapping, onSelect, optional = fa
   </label>;
 }
 
-function Preview({ rows, data, assign }) {
+function Preview({ rows, data, source, assign }) {
   return <Paginated rows={rows} unit={['cotação', 'cotações']} render={records =>
     <DataTable label="Prévia das cotações" headers={[
-      'Código do fornecedor', 'Peça na KORE', { label: 'Preço', className: 'numeric' }, 'Estoque', 'Situação',
+      'Código do fornecedor', 'Peça na KORE', { label: 'Preço', className: 'numeric' }, 'Estoque', 'Situação e alertas',
     ]}>
-      {records.map(row => <tr key={row.index}>
-        <td><strong>{row.code || '—'}</strong></td>
-        <td>{row.locked ? data.byProduct[row.productId].name :
-          <SelectControl label={'Associar peça ao código ' + (row.code || 'inválido')} value={row.productId}
-            onChange={event => assign(row.code, event.target.value)}>
-            <option value="">Selecione a peça</option>
-            {data.products.map(product => <option key={product.id} value={product.id}>{product.name} · {product.sku}</option>)}
-          </SelectControl>}</td>
-        <td className="numeric cell-strong">{money(row.amount)}</td>
-        <td>{row.stock == null ? '—' : row.stock}</td>
-        <td><Tag tone={row.issue ? 'amber' : 'green'}>{row.issue || 'Pronta'}</Tag></td>
-      </tr>)}
+      {records.map(row => {
+        const prior = row.productId ? (data.offersByProduct.get(row.productId) || []).find(o => o.supplierId === source) : null;
+        const deltaPct = prior?.amount > 0 && row.amount != null ? ((row.amount - prior.amount) / prior.amount) : null;
+        const alert = row.issue ? row.issue :
+          deltaPct != null && deltaPct >= 0.1 ? `Aumento de ${(deltaPct * 100).toFixed(1)}%` :
+            row.stock === 0 ? 'Ruptura informada (0)' : 'Pronta';
+        const tone = row.issue ? 'amber' : (deltaPct >= 0.1 || row.stock === 0) ? 'red' : 'green';
+        return <tr key={row.index}>
+          <td><strong>{row.code || '—'}</strong></td>
+          <td>{row.locked ? data.byProduct[row.productId].name :
+            <SelectControl label={'Associar peça ao código ' + (row.code || 'inválido')} value={row.productId}
+              onChange={event => assign(row.code, event.target.value)}>
+              <option value="">Selecione a peça</option>
+              {data.products.map(product => <option key={product.id} value={product.id}>{product.name} · {product.sku}</option>)}
+            </SelectControl>}</td>
+          <td className="numeric cell-strong">{money(row.amount)}</td>
+          <td>{row.stock == null ? '—' : row.stock}</td>
+          <td><Tag tone={tone}>{alert}</Tag></td>
+        </tr>;
+      })}
     </DataTable>}/>;
 }
 
@@ -182,7 +190,7 @@ export function Imports({ data, mode, onImported, openReport }) {
             <div className="panel-header"><div><h2>Prévia da importação</h2>
               <p>{pending ? quantityLabel(pending, 'cotação para revisar', 'cotações para revisar') : 'Confira as peças associadas aos códigos.'}</p></div>
             </div>
-            <Preview key={sheet.name} rows={rows} data={data}
+            <Preview key={sheet.name} rows={rows} data={data} source={source}
               assign={(code, piece) => { setAssociations(previous => ({ ...previous, [code]: piece })); setResult(null); }}/>
           </section> : <InlineError message="Selecione colunas distintas para código, preço e estoque."/>}
           <div className="sheet-submit">

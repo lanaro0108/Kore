@@ -1,4 +1,6 @@
 import { handleApi } from './api.mjs';
+import { handlePaymentWebhook, reconcilePayments } from './payments.mjs';
+import { expireStaleReservations } from './stock.mjs';
 import html from 'virtual:html';
 import css from '../client/style.css';
 import storeHtml from 'virtual:store-html';
@@ -24,10 +26,19 @@ function asset(body, type) {
   return new Response(body, { headers: { ...assetHeaders, 'Content-Type': type } });
 }
 
-const adminApis = new Set(['/api/workspace', '/api/history', '/api/invoices', '/api/imports', '/api/product-image']);
+const adminApis = new Set([
+  '/api/workspace', '/api/history', '/api/invoices', '/api/imports', '/api/product-image',
+  '/api/orders', '/api/finance', '/api/shipments', '/api/org',
+]);
 
 export function isAdminRoute(pathname) {
   return pathname === '/admin' || pathname.startsWith('/admin/') || adminApis.has(pathname);
+}
+
+const privateStorePages = new Set(['/carrinho', '/conta', '/checkout']);
+
+function isPrivateStorePath(pathname) {
+  return privateStorePages.has(pathname) || pathname.startsWith('/pedido/') || pathname.startsWith('/checkout/');
 }
 
 function storePage(request, env, product = null, status = 200) {
@@ -35,12 +46,17 @@ function storePage(request, env, product = null, status = 200) {
   const origin = storeOrigin(env, url);
   const canonical = origin + url.pathname;
   const image = product?.imageUrl ? origin + product.imageUrl : '';
-  const title = product ? product.name + ' | KORE Motopeças' : url.pathname === '/politica-de-privacidade'
-    ? 'Privacidade | KORE Motopeças' : 'KORE | Peças e acessórios para motocicletas';
+  const title = product ? product.name + ' | KORE Motopeças'
+    : url.pathname === '/politica-de-privacidade' ? 'Privacidade | KORE Motopeças'
+      : url.pathname === '/carrinho' ? 'Carrinho | KORE Motopeças'
+        : url.pathname === '/conta' ? 'Minha Conta | KORE Motopeças'
+          : url.pathname.startsWith('/checkout') ? 'Finalizar Pedido | KORE Motopeças'
+            : url.pathname.startsWith('/pedido/') ? 'Acompanhar Pedido | KORE Motopeças'
+              : 'KORE | Peças e acessórios para motocicletas';
   const description = product
     ? (product.descriptionShort || product.name + ' · Peça e acessório para motocicleta na KORE.').slice(0, 170)
     : 'Consulte o catálogo KORE, pesquise por peça e veja as aplicações cadastradas para motocicletas.';
-  const indexable = !__KORE_PUBLIC_DEMO__ && storeIndexable(env) && status === 200;
+  const indexable = !__KORE_PUBLIC_DEMO__ && storeIndexable(env) && status === 200 && !isPrivateStorePath(url.pathname);
   const productData = product && JSON.stringify({
     '@context': 'https://schema.org', '@type': 'Product', name: product.name, sku: product.sku,
     description: product.descriptionShort || product.description || product.name,
@@ -71,6 +87,10 @@ export default {
     const url = new URL(request.url);
     const { pathname } = url;
     if (pathname.startsWith('/api/store/')) return handleStoreApi(request, env);
+    if (!__KORE_PUBLIC_DEMO__ && pathname.startsWith('/api/webhooks/payments/')) {
+      const provider = pathname.slice('/api/webhooks/payments/'.length);
+      return handlePaymentWebhook(request, env, provider);
+    }
     if (!__KORE_PUBLIC_DEMO__ && adminApis.has(pathname)) {
       return handleApi(request, env);
     }
@@ -99,8 +119,15 @@ export default {
         break;
       case '/':
       case '/politica-de-privacidade':
+      case '/carrinho':
+      case '/conta':
+      case '/checkout':
         return storePage(request, env);
       default: break;
+    }
+
+    if (pathname.startsWith('/pedido/') || pathname.startsWith('/checkout/pagamento/')) {
+      return storePage(request, env);
     }
 
     if (pathname === '/admin/' || /^\/admin(?:\/[^/]+)?$/.test(pathname)) {
@@ -119,5 +146,14 @@ export default {
       return storePage(request, env, await productResponse.json());
     }
     return new Response('Página não encontrada.', { status: 404, headers: { 'X-Content-Type-Options': 'nosniff' } });
+  },
+  async scheduled(_event, env) {
+    if (__KORE_PUBLIC_DEMO__ || !env?.DB || !env?.KORE_STORE_OWNER) return;
+    try {
+      await expireStaleReservations(env.DB, env.KORE_STORE_OWNER);
+      await reconcilePayments(env.DB, env, env.KORE_STORE_OWNER);
+    } catch (error) {
+      console.error('KORE scheduled maintenance', error.name);
+    }
   },
 };

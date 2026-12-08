@@ -44,17 +44,39 @@ const database = initSql().then(({ Database }) => {
   };
 });
 
+const demoCookieJar = new Map();
+
 export async function demoFetch(path, options) {
   const url = new URL(path, window.location.origin);
   url.searchParams.set('mode', 'demo');
-  const request = new Request(url, options);
+  const headers = new Headers(options?.headers || {});
+  if (demoCookieJar.size) {
+    headers.set('cookie', Array.from(demoCookieJar.entries()).map(([k, v]) => `${k}=${v}`).join('; '));
+  }
+  const request = new Request(url, { ...options, headers });
   request.headers.set('oai-authenticated-user-id', 'public-demo');
   const db = await database;
   request.signal.throwIfAborted?.();
+  let response;
   if (url.pathname.startsWith('/api/store/')) {
     const owner = JSON.stringify(['public-demo', 'demo-motos']);
     await ensureDemo(db, owner);
-    return handleStoreApi(request, { DB: db, KORE_STORE_OWNER: owner }, { demo: true });
+    response = await handleStoreApi(request, { DB: db, KORE_STORE_OWNER: owner, KORE_PAYMENT_PROVIDER: 'sandbox', KORE_ENV: 'demo' }, { demo: true });
+  } else {
+    response = await handleApi(request, { DB: db, KORE_PAYMENT_PROVIDER: 'sandbox', KORE_ENV: 'demo' });
   }
-  return handleApi(request, { DB: db });
+  const setCookies = typeof response.headers.getSetCookie === 'function'
+    ? response.headers.getSetCookie()
+    : (response.headers.get('set-cookie') ? [response.headers.get('set-cookie')] : []);
+  for (const raw of setCookies) {
+    const pair = raw.split(';')[0];
+    const eq = pair.indexOf('=');
+    if (eq > 0) {
+      const k = pair.slice(0, eq).trim();
+      const v = pair.slice(eq + 1).trim();
+      if (raw.toLowerCase().includes('max-age=0')) demoCookieJar.delete(k);
+      else demoCookieJar.set(k, v);
+    }
+  }
+  return response;
 }

@@ -1,5 +1,8 @@
 import { today } from './dates.mjs';
 import { id, InputError } from './input.mjs';
+import { getCustomerSession, handleStoreCustomerApi } from './customers.mjs';
+import { downloadOrderInvoiceForCustomer } from './invoices.mjs';
+import { expireStaleReservations } from './stock.mjs';
 
 const publicHeaders = { 'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff' };
 const privateHeaders = { 'Cache-Control': 'private, no-store', 'X-Content-Type-Options': 'nosniff' };
@@ -42,7 +45,9 @@ function searchPattern(value) {
 }
 
 function publicProduct(row) {
+  const availableOwn = Math.max(0, (row.ownStock || 0) - (row.reservedStock || 0));
   return {
+    id: row.id,
     slug: row.slug,
     name: row.name,
     sku: row.sku,
@@ -53,8 +58,11 @@ function publicProduct(row) {
     description: row.description,
     salePrice: row.salePrice,
     imageUrl: row.imageKey ? imagePath(row.imageKey) : '',
-    availability: row.ownStock > 0 ? 'own' : row.supplierAvailable ? 'supplier' : 'confirm',
-    availabilityDay: row.ownStock > 0 ? '' : row.availabilityDay || '',
+    availability: availableOwn > 0 ? 'own' : row.supplierAvailable ? 'supplier' : 'confirm',
+    availabilityDay: availableOwn > 0 ? '' : row.availabilityDay || '',
+    hasOwnStock: availableOwn > 0,
+    allowSupplierCheckout: Boolean(row.allowSupplierCheckout),
+    soldCount: row.soldCount || 0,
   };
 }
 
@@ -62,7 +70,9 @@ function productSelect() {
   return `SELECT p.id, p.name, p.sku, p.category, p.sale_price AS salePrice, p.description_short AS descriptionShort,
     p.description, p.manufacturer, p.manufacturer_code AS manufacturerCode, p.slug, COALESCE(p.image_key, (SELECT gallery.image_key FROM product_gallery_images gallery
       WHERE gallery.owner = p.owner AND gallery.product_id = p.id ORDER BY gallery.created_at, gallery.image_key LIMIT 1)) AS imageKey,
-    p.own_stock AS ownStock,
+    p.own_stock AS ownStock, p.reserved_stock AS reservedStock, p.allow_supplier_checkout AS allowSupplierCheckout,
+    COALESCE((SELECT SUM(oi.quantity) FROM order_items oi JOIN orders o ON o.owner = oi.owner AND o.id = oi.order_id
+      WHERE oi.owner = p.owner AND oi.product_id = p.id AND o.payment_status = 'paid'), 0) AS soldCount,
     COALESCE((SELECT MAX(pr.observed_day) FROM offers o JOIN prices pr ON pr.entry = (
       SELECT latest.entry FROM prices latest WHERE latest.owner = o.owner AND latest.product_id = o.product_id
         AND latest.supplier_id = o.supplier_id ORDER BY latest.observed_day DESC, latest.entry DESC LIMIT 1)
@@ -118,9 +128,9 @@ function filters(url, owner) {
         AND latest.supplier_id = o.supplier_id ORDER BY latest.observed_day DESC, latest.entry DESC LIMIT 1)
       WHERE o.owner = p.owner AND o.product_id = p.id AND pr.stock > 0 AND pr.observed_day >= ?
       AND ${completeSheetMissing('o', 'pr')})`;
-    if (availability === 'own') clauses.push('p.own_stock > 0');
-    else if (availability === 'supplier') { clauses.push('p.own_stock = 0 AND ' + supplierAvailable); values.push(today()); }
-    else { clauses.push('p.own_stock = 0 AND NOT ' + supplierAvailable); values.push(today()); }
+    if (availability === 'own') clauses.push('(p.own_stock - p.reserved_stock) > 0');
+    else if (availability === 'supplier') { clauses.push('(p.own_stock - p.reserved_stock) <= 0 AND ' + supplierAvailable); values.push(today()); }
+    else { clauses.push('(p.own_stock - p.reserved_stock) <= 0 AND NOT ' + supplierAvailable); values.push(today()); }
   }
   const hasBikeFilter = make || model || version || yearText;
   if (hasBikeFilter) {
@@ -162,11 +172,21 @@ export async function storeMotorcycles(db, owner) {
 }
 
 async function catalog(db, owner, url, env) {
+  await expireStaleReservations(db, owner);
   const { where, values } = filters(url, owner);
   const page = safePage(url);
   const fresh = today();
   const start = (page - 1) * maxPageSize;
-  const order = url.searchParams.get('sort') === 'newest' ? 'p.created_at DESC, p.id DESC' : 'p.name COLLATE NOCASE, p.id';
+  const sortParam = url.searchParams.get('sort') || '';
+  const order = sortParam === 'newest'
+    ? 'p.created_at DESC, p.id DESC'
+    : sortParam === 'price_asc'
+      ? 'p.sale_price ASC, p.name COLLATE NOCASE'
+      : sortParam === 'price_desc'
+        ? 'p.sale_price DESC, p.name COLLATE NOCASE'
+        : sortParam === 'bestsellers'
+          ? 'soldCount DESC, p.store_featured DESC, p.name COLLATE NOCASE'
+          : 'p.name COLLATE NOCASE, p.id';
   const [count, rows, cats, brands] = await db.batch([
     statement(db, `SELECT COUNT(*) AS total FROM products p WHERE ${where}`, ...values),
     statement(db, `${productSelect()} WHERE ${where} ORDER BY ${order} LIMIT ? OFFSET ?`,
@@ -225,9 +245,25 @@ export async function handleStoreApi(request, env, { demo = false } = {}) {
   const db = env.DB;
   const owner = storeOwner(env, demo);
   if (!db || !owner) return Response.json({ error: 'A loja ainda não está configurada.' }, { status: 503, headers: privateHeaders });
-  if (request.method !== 'GET') return Response.json({ error: 'Método indisponível.' }, { status: 405, headers: publicHeaders });
   const url = new URL(request.url);
   try {
+    const invMatch = url.pathname.match(/^\/api\/store\/account\/invoices\/([^/]+)$/);
+    if (invMatch && request.method === 'GET') {
+      const session = await getCustomerSession(request, db, owner);
+      if (!session) throw new InputError('Entre na sua conta para baixar documentos fiscais.', 401);
+      const file = url.searchParams.get('file') || 'danfe';
+      return await downloadOrderInvoiceForCustomer(db, env, owner, decodeURIComponent(invMatch[1]), session.customerId, file);
+    }
+    if (
+      url.pathname.startsWith('/api/store/auth/') ||
+      url.pathname === '/api/store/cart' ||
+      url.pathname.startsWith('/api/store/shipping/') ||
+      url.pathname === '/api/store/checkout' ||
+      url.pathname.startsWith('/api/store/account/')
+    ) {
+      return await handleStoreCustomerApi(request, env, owner, { demo });
+    }
+    if (request.method !== 'GET') return Response.json({ error: 'Método indisponível.' }, { status: 405, headers: publicHeaders });
     if (url.pathname === '/api/store/catalog') return Response.json(await catalog(db, owner, url, env), { headers: publicHeaders });
     if (url.pathname === '/api/store/motorcycles') {
       const [items, cats] = await Promise.all([storeMotorcycles(db, owner), categories(db, owner)]);

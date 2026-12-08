@@ -72,7 +72,15 @@ function ProductFields({ record, data, mode }) {
       <MoneyField label="Preço de venda" name="salePrice" defaultValue={moneyInput(record?.salePrice)}/>
       <Status value={record?.status}/>
     </div>
-    <Field label="Estoque próprio confirmado"><input type="number" name="ownStock" min="0" max="9999999" required defaultValue={record?.ownStock ?? 0}/></Field>
+    <div className="field-row">
+      <Field label="Estoque próprio confirmado"><input type="number" name="ownStock" min="0" max="9999999" required defaultValue={record?.ownStock ?? 0}/></Field>
+      <Field label="Estoque mínimo (alerta)"><input type="number" name="minStock" min="0" max="9999999" defaultValue={record?.minStock ?? 0}/></Field>
+    </div>
+    <div className="field-row">
+      <Field label="NCM padrão (8 dígitos)"><input name="ncm" maxLength={8} inputMode="numeric" defaultValue={record?.ncm ?? ''} placeholder="Ex. 87141000"/></Field>
+      <Field label="CFOP padrão"><input name="cfopDefault" maxLength={4} inputMode="numeric" defaultValue={record?.cfopDefault ?? ''} placeholder="Ex. 5102"/></Field>
+      <Field label="Peso (gramas)"><input type="number" name="weightGrams" min="0" max="500000" defaultValue={record?.weightGrams ?? 500}/></Field>
+    </div>
     <label className="sheet-complete product-publish">
       <input type="checkbox" name="storeEnabled" defaultChecked={Boolean(record?.storeEnabled)}/>
       <span><strong>Publicar na loja</strong><small>Somente produtos ativos e publicados aparecem no catálogo.</small></span>
@@ -80,6 +88,10 @@ function ProductFields({ record, data, mode }) {
     <label className="sheet-complete">
       <input type="checkbox" name="storeFeatured" defaultChecked={Boolean(record?.storeFeatured)}/>
       <span>Destacar no catálogo</span>
+    </label>
+    <label className="sheet-complete">
+      <input type="checkbox" name="allowSupplierCheckout" defaultChecked={Boolean(record?.allowSupplierCheckout)}/>
+      <span>Permitir checkout direto sem confirmação prévia quando usar estoque de fornecedor</span>
     </label>
     <Field label="Aplicações verificadas (uma por linha)"><textarea name="fitments" rows="4" maxLength="12000"
       defaultValue={(record?.fitments || []).map(item => [item.make, item.model, item.version, item.yearFrom, item.yearTo, item.notes].join(' | ')).join('\n')}
@@ -241,8 +253,11 @@ function prepare(kind, form, record, savedId) {
   if (kind === 'product') {
     values.salePrice = centsFromInput(raw.salePrice, 'preço de venda');
     values.ownStock = Number(raw.ownStock);
+    values.minStock = Number(raw.minStock || 0);
+    values.weightGrams = Number(raw.weightGrams || 500);
     values.storeEnabled = form.get('storeEnabled') === 'on';
     values.storeFeatured = form.get('storeFeatured') === 'on';
+    values.allowSupplierCheckout = form.get('allowSupplierCheckout') === 'on';
     values.oemCodes = String(raw.oemCodes || '').split(/\r?\n/).map(value => value.trim()).filter(Boolean);
     values.fitments = String(raw.fitments || '').split(/\r?\n/).map(line => line.trim()).filter(Boolean).map(line => {
       const [make = '', model = '', version = '', yearFrom = '', yearTo = '', ...notes] = line.split('|').map(value => value.trim());
@@ -391,5 +406,72 @@ export function RecordForm({ kind, record, data, mode, onClose, onSaved, open })
             </footer>
           </fieldset>
         </form>}
+  </Dialog>;
+}
+
+
+export function StockAdjustDialog({ product, data, mode, onClose, onSaved }) {
+  const [movementType, setMovementType] = useState('in');
+  const [quantity, setQuantity] = useState('1');
+  const [reason, setReason] = useState('');
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState('');
+  const movements = (data.stockMovements || []).filter(m => m.productId === product.id).slice(0, 10);
+
+  async function submit(e) {
+    e.preventDefault();
+    if (busy) return;
+    setError('');
+    setBusy(true);
+    try {
+      const res = await apiFetch('/api/orders?mode=' + encodeURIComponent(mode), {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          action: 'stock.adjust',
+          productId: product.id,
+          movementType,
+          quantity: Number(quantity),
+          reason,
+        }),
+      });
+      const json = await res.json();
+      if (!res.ok) throw new Error(json.error || 'Erro ao ajustar estoque.');
+      onSaved('Estoque próprio atualizado');
+    } catch (err) {
+      setError(err.message);
+      setBusy(false);
+    }
+  }
+
+  return <Dialog title={'Estoque próprio · ' + product.name} subtitle={`SKU ${product.sku} · Físico: ${product.ownStock || 0} · Reservado: ${product.reservedStock || 0}`} onClose={onClose} className="wide-dialog" busy={busy}>
+    <form onSubmit={submit}>
+      <fieldset disabled={busy} className="form-body">
+        <div className="field-row">
+          <Field label="Movimentação">
+            <SelectControl value={movementType} onChange={e => setMovementType(e.target.value)}>
+              <option value="in">Entrada (+)</option>
+              <option value="out">Saída manual (−)</option>
+              <option value="adjustment">Definir saldo exato</option>
+            </SelectControl>
+          </Field>
+          <Field label="Quantidade"><input type="number" min={movementType === 'adjustment' ? 0 : 1} max={9999999} required value={quantity} onChange={e => setQuantity(e.target.value)}/></Field>
+        </div>
+        <Field label="Motivo da movimentação"><input required maxLength={240} value={reason} onChange={e => setReason(e.target.value)} placeholder="Ex.: Recebimento de nota de compra, inventário…"/></Field>
+        <InlineError message={error}/>
+        {movements.length > 0 && <div className="form-section">
+          <h3>Movimentações recentes</h3>
+          <ul className="timeline-list">
+            {movements.map(m => (
+              <li key={m.id}><strong>{m.movementType}</strong>: {m.previousStock} -&gt; {m.newStock} ({m.quantity}) · <span>{m.reason}</span></li>
+            ))}
+          </ul>
+        </div>}
+      </fieldset>
+      <footer className="dialog-footer">
+        <button type="button" className="button button-secondary" onClick={onClose}>Fechar</button>
+        <button type="submit" className="button button-primary" disabled={busy}>{busy && <Loader2 size={16} className="spin"/>}Salvar movimentação</button>
+      </footer>
+    </form>
   </Dialog>;
 }
