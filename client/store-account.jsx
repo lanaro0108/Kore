@@ -99,7 +99,7 @@ export function AuthPanel({ onAuthenticated, redirectNote = '' }) {
   }
 
   return <section className="store-auth-card panel">
-    <div className="store-selection" style={{ marginBottom: 18 }}>
+    <div className="store-auth-tabs">
       <button type="button" aria-pressed={mode === 'login'} onClick={() => { setMode('login'); setError(''); }}>Entrar</button>
       <button type="button" aria-pressed={mode === 'register'} onClick={() => { setMode('register'); setError(''); }}>Criar conta</button>
       <button type="button" aria-pressed={mode === 'forgot'} onClick={() => { setMode('forgot'); setError(''); }}>Recuperar senha</button>
@@ -385,7 +385,7 @@ export function AccountPage({ auth, onAuthChange }) {
   }
 
   return <div className="store-account-wrap">
-    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 12, marginBottom: 18 }}>
+    <div className="store-account-heading">
       <div>
         <span className="store-eyebrow">CONTA DO CLIENTE</span>
         <h1>Olá, {auth.customer.name}</h1>
@@ -394,7 +394,7 @@ export function AccountPage({ auth, onAuthChange }) {
       <button type="button" className="button button-secondary" onClick={logout}><LogOut size={16}/>Sair</button>
     </div>
 
-    <div className="store-selection" style={{ marginBottom: 18 }}>
+    <div className="store-account-tabs">
       <button type="button" aria-pressed={tab === 'orders'} onClick={() => setTab('orders')}><ShoppingBag size={15}/>Meus pedidos ({orders.length})</button>
       <button type="button" aria-pressed={tab === 'addresses'} onClick={() => setTab('addresses')}><MapPin size={15}/>Endereços ({addresses.length})</button>
       <button type="button" aria-pressed={tab === 'profile'} onClick={() => setTab('profile')}><User size={15}/>Dados e privacidade</button>
