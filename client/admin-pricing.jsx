@@ -1,8 +1,8 @@
 import { apiFetch } from './api-client.mjs';
 import { useMemo, useState } from 'react';
-import { AlertTriangle, Calculator, Check, Percent } from 'lucide-react';
+import { Calculator, Check } from 'lucide-react';
 import { DataTable, Empty, FilterInput, InlineError, PageHeading, Tag } from './components.jsx';
-import { money, moneyInput, centsFromInput, normalize, percent } from './model.mjs';
+import { formatInt, money, centsFromInput, normalize, percent } from './model.mjs';
 import { Paginated } from './views.jsx';
 
 export function Pricing({ data, mode, canWrite, onRefresh }) {
@@ -86,7 +86,7 @@ export function Pricing({ data, mode, canWrite, onRefresh }) {
     />
     <InlineError message={error}/>
 
-    <section className="panel" style={{ padding: 18, marginBottom: 18 }}>
+    <section className="panel pricing-assumptions" style={{ padding: 18, marginBottom: 18 }}>
       <div className="field-row">
         <label className="form-field"><span>Impostos est. (%)</span><input value={taxPct} onChange={e => setTaxPct(e.target.value)}/></label>
         <label className="form-field"><span>Taxas pagamento (%)</span><input value={feePct} onChange={e => setFeePct(e.target.value)}/></label>

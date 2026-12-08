@@ -49,7 +49,7 @@ function currentMode() {
 }
 
 function Masthead({ page, mode, openSearch, openMode, drawer, toggleDrawer, closeDrawer }) {
-  return <header className="masthead">
+  return <header className="masthead admin-masthead">
     <div className="masthead-inner">
       <a className="brand-link" href={'#' + defaultPage} onClick={closeDrawer} aria-label="KORE, relatório diário"><Brand/></a>
       {drawer && <button className="nav-backdrop" onClick={closeDrawer} aria-label="Fechar menu"/>}

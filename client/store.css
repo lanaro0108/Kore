@@ -19,12 +19,6 @@
 .store-search:focus-within { border-color: #4b4ecb; outline: 2px solid #c9c8ff; outline-offset: 1px; }
 .store-search input { width: 100%; min-width: 0; border: 0; outline: 0; color: #171c32; background: transparent; font-size: .94rem; }
 .store-search input::placeholder { color: #69728a; }
-.store-trust-strip { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px; margin-top: 14px; }
-.store-trust-strip > div { display: flex; align-items: center; gap: 12px; min-width: 0; min-height: 72px; padding: 13px 16px;
-  border: 1px solid #e2e4ed; border-radius: var(--radius); background: #fff; color: #343b55;
-  box-shadow: 0 4px 16px #0b102b0a; font-size: .86rem; font-weight: 620; line-height: 1.4; }
-.store-trust-strip svg { box-sizing: content-box; flex: none; width: 19px; height: 19px; padding: 8px; border-radius: 10px;
-  color: var(--indigo-action); background: var(--indigo-tint); }
 .store-demo-note { margin-top: 17px; padding: 11px 15px; border-left: 3px solid #7776d9; background: #f0efff; color: #34375d; font-size: .87rem; }
 .store-account-wrap { width: min(100%, 1120px); margin-inline: auto; }
 .store-account-wrap > h1 { margin: 8px 0 7px; color: var(--brand-navy); font-family: var(--display-font); font-size: clamp(1.8rem, 4vw, 2.45rem); letter-spacing: -.045em; }
@@ -183,8 +177,6 @@
   .store-product-grid { grid-template-columns: repeat(3, minmax(0, 1fr)); }
 }
 @media (max-width: 840px) {
-  .store-trust-strip { grid-template-columns: 1fr; gap: 8px; }
-  .store-trust-strip > div { min-height: 58px; padding: 10px 13px; }
   .store-checkout-grid { grid-template-columns: minmax(0, 1fr); gap: 14px; }
   .store-checkout-grid > aside.panel { position: static; }
   .store-fitment-filter { grid-template-columns: 1fr; gap: 14px; }

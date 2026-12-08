@@ -102,12 +102,6 @@ function Catalog({ onAddToCart, addingId }) {
       <img className="store-hero-photo" src="/assets/store-hero.webp" alt="" fetchPriority="high" width="1200" height="800"/>
     </section>
 
-    <section className="store-trust-strip" aria-label="Garantias comerciais">
-      <div><Check size={16}/><span>Aplicações conferidas por marca, modelo e ano</span></div>
-      <div><Truck size={16}/><span>Estoque próprio com reserva imediata e envio nacional</span></div>
-      <div><ShieldCheck size={16}/><span>Checkout seguro e acompanhamento do pedido na conta</span></div>
-    </section>
-
     {publicDemo && <div className="store-demo-note">Demonstração com dados fictícios. Cobranças e solicitações usam ambiente simulado.</div>}
     <section className="store-fitment-filter panel" id="compatibilidade" aria-labelledby="fitment-title">
       <div className="store-fitment-heading">
