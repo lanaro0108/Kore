@@ -4,6 +4,11 @@ import { apiFetch } from './api-client.mjs';
 import { money } from './model.mjs';
 import { AuthPanel, OrderDetailView } from './store-account.jsx';
 
+function shippingCost(option) {
+  if (option.id === 'manual-quote') return 'Frete a confirmar';
+  return option.freightCents === 0 ? 'Grátis' : money(option.freightCents);
+}
+
 export function CartPage({ cart, auth, onCartChange, onCheckout }) {
   const [zipcode, setZipcode] = useState('');
   const [quote, setQuote] = useState(null);
@@ -92,13 +97,13 @@ export function CartPage({ cart, auth, onCartChange, onCheckout }) {
           </form>
           {quote?.options?.length > 0 && <ul className="timeline-list" style={{ marginTop: 10 }}>
             {quote.options.map(opt => (
-              <li key={opt.id}><strong>{opt.carrier} — {opt.service}</strong>: {opt.requiresQuoteConfirmation && opt.freightCents === 0 ? 'A confirmar' : money(opt.freightCents)}
+              <li key={opt.id}><strong>{opt.carrier} — {opt.service}</strong>: {shippingCost(opt)}
                 {opt.estimatedDays != null && ` (${opt.estimatedDays} dia(s) úteis)`}</li>
             ))}
           </ul>}
           <div className="sale-totals" style={{ marginTop: 14 }}>
             <div><span>Subtotal</span><strong>{money(cart.subtotal)}</strong></div>
-            <div><span>Entrega</span><strong>{quote?.options?.[0] ? (quote.options[0].freightCents > 0 ? money(quote.options[0].freightCents) : 'A confirmar / retirada') : 'Calcular no checkout'}</strong></div>
+            <div><span>Entrega</span><strong>{quote?.options?.[0] ? shippingCost(quote.options[0]) : 'Calcular no checkout'}</strong></div>
           </div>
           <button type="button" className="store-button" style={{ width: '100%', marginTop: 16 }}
             disabled={busy || cart.hasUnavailable} onClick={onCheckout}>
@@ -157,22 +162,29 @@ export function CheckoutPage({ cart, auth, onAuthChange, onCartRefresh }) {
     return () => { active = false; };
   }, []);
 
-  const activeZipcode = useNewAddress
+  const activeZipcode = (useNewAddress
     ? newAddress.zipcode
-    : (addresses.find(a => a.id === selectedAddressId)?.zipcode || '');
+    : (addresses.find(a => a.id === selectedAddressId)?.zipcode || '')).replace(/\D/g, '');
+  const cartItems = cart?.items;
 
   useEffect(() => {
-    const clean = String(activeZipcode || '').replace(/\D/g, '');
-    if (clean.length !== 8 || !cart?.items?.length) return;
+    setQuote(null);
+    setShippingOptionId('');
+    if (activeZipcode.length !== 8 || !cartItems?.length) return;
+    const controller = new AbortController();
     apiFetch('/api/store/shipping/quote', {
-      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ zipcode: clean }),
-    }).then(r => r.json()).then(q => {
-      if (q.options?.length) {
-        setQuote(q);
-        setShippingOptionId(q.options[0].id);
+      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ zipcode: activeZipcode }),
+      signal: controller.signal,
+    }).then(async response => {
+      if (!response.ok) return;
+      const result = await response.json();
+      if (!controller.signal.aborted && result.options?.length) {
+        setQuote({ ...result, cartItems });
+        setShippingOptionId(result.options.find(option => option.id !== 'manual-quote')?.id || '');
       }
     }).catch(() => {});
-  }, [activeZipcode, cart?.items?.length]);
+    return () => controller.abort();
+  }, [activeZipcode, cartItems]);
 
   if (!auth?.customer) {
     return <div className="store-account-wrap">
@@ -193,12 +205,13 @@ export function CheckoutPage({ cart, auth, onAuthChange, onCartRefresh }) {
     </div>;
   }
 
-  const chosenShipping = quote?.options?.find(o => o.id === shippingOptionId) || quote?.options?.[0];
+  const shippingOptions = quote?.zipcode === activeZipcode && quote.cartItems === cartItems ? quote.options : [];
+  const chosenShipping = shippingOptions.find(option => option.id === shippingOptionId && option.id !== 'manual-quote');
   const total = cart.subtotal + (chosenShipping?.freightCents || 0);
 
   async function submitCheckout(e) {
     e.preventDefault();
-    if (busy) return;
+    if (busy || !chosenShipping) return;
     if (!cart.requiresSupplierConfirmation && (!paymentConfig.configured || !paymentConfig.supportedMethods.includes(paymentMethod))) {
       setError('O pagamento não está disponível neste ambiente. Tente novamente mais tarde.');
       return;
@@ -210,7 +223,9 @@ export function CheckoutPage({ cart, auth, onAuthChange, onCartRefresh }) {
         cpf,
         phone,
         ...(useNewAddress ? { address: newAddress } : { addressId: selectedAddressId }),
-        shippingOptionId,
+        shippingOptionId: chosenShipping.id,
+        expectedFreight: chosenShipping.freightCents,
+        expectedSubtotal: cart.subtotal,
         paymentMethod,
         notes,
       };
@@ -220,6 +235,11 @@ export function CheckoutPage({ cart, auth, onAuthChange, onCartRefresh }) {
         body: JSON.stringify(payload),
       });
       const json = await res.json();
+      if (json.code === 'checkout_review_changed') {
+        setQuote(null);
+        setShippingOptionId('');
+        onCartRefresh?.();
+      }
       if (!res.ok) throw new Error(json.error || 'Não foi possível concluir o pedido.');
       setResult(json);
       onCartRefresh?.();
@@ -279,11 +299,11 @@ export function CheckoutPage({ cart, auth, onAuthChange, onCartRefresh }) {
 
         <section className="panel" style={{ padding: 18 }}>
           <h3>3. Modalidade de entrega</h3>
-          {quote?.options?.length ? <div style={{ marginTop: 10, display: 'grid', gap: 8 }}>
-            {quote.options.map(opt => (
+          {shippingOptions.length ? <div style={{ marginTop: 10, display: 'grid', gap: 8 }}>
+            {shippingOptions.map(opt => (
               <label key={opt.id} className="sheet-complete">
-                <input type="radio" name="shippingOpt" checked={shippingOptionId === opt.id} onChange={() => setShippingOptionId(opt.id)}/>
-                <span><strong>{opt.carrier} — {opt.service}</strong> · {opt.freightCents > 0 ? money(opt.freightCents) : (opt.requiresQuoteConfirmation ? 'Frete a confirmar' : 'Grátis')}
+                <input type="radio" name="shippingOpt" checked={shippingOptionId === opt.id} disabled={opt.id === 'manual-quote'} onChange={() => setShippingOptionId(opt.id)}/>
+                <span><strong>{opt.carrier} — {opt.service}</strong> · {shippingCost(opt)}
                   {opt.note && <small>{opt.note}</small>}</span>
               </label>
             ))}
@@ -320,7 +340,7 @@ export function CheckoutPage({ cart, auth, onAuthChange, onCartRefresh }) {
         </ul>
         <div className="sale-totals" style={{ marginTop: 14 }}>
           <div><span>Subtotal</span><strong>{money(cart.subtotal)}</strong></div>
-          <div><span>Frete</span><strong>{chosenShipping ? (chosenShipping.freightCents > 0 ? money(chosenShipping.freightCents) : 'A confirmar') : '—'}</strong></div>
+          <div><span>Frete</span><strong>{chosenShipping ? shippingCost(chosenShipping) : '—'}</strong></div>
           <div><span>Total</span><strong>{money(total)}</strong></div>
         </div>
         <button type="submit" className="store-button" style={{ width: '100%', marginTop: 16 }} disabled={busy || !chosenShipping || (!cart.requiresSupplierConfirmation && (!paymentConfig.configured || !paymentConfig.supportedMethods.includes(paymentMethod)))}>

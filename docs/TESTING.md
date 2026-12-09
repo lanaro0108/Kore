@@ -23,16 +23,24 @@ npm run dev
 - Webhook sandbox assinado, repetição e conteúdo mínimo persistido.
 - Recuperação de cobrança Asaas encontrada pela referência sem criar nova cobrança; consulta de status Mercado Pago em conciliação e confirmação tardia após expiração local.
 - Métodos de pagamento publicados de acordo com a configuração e bloqueio de cartão no Asaas até que a entrada/tokenização esteja implementada.
+- Checkout com revisão de subtotal e frete, bloqueio de frete manual, cobrança simulada, deduplicação de pedido e liberação da reserva no cancelamento.
 - Validação das expressões Cron comercial e rejeição de campos fora de faixa.
 - Painel, RBAC/isolamento de workspace, catálogo, publicação, compatibilidade, imagens, importação idempotente, NF-e simulada, hostnames, proteção contra header Access forjado e SEO.
 
-Os testes não demonstram duas compras reais concorrentes da última unidade, compra completa da loja no navegador, conectividade remota, contrato de pagamento, NF-e real, frete real, carga, acessibilidade integral nem recuperação de backup. Esses pontos estão no checklist de produção.
+## Compra em navegador
 
-## Verificação HTTP local
+```sh
+npx playwright install chromium
+npm run check:browser
+```
 
-O teste do Worker simula requisições, mas não controla um navegador. Não havia Playwright nem ferramenta de browser conectada nesta execução; portanto não foram registrados resultados de Chromium, resoluções, teclado ou leitores de tela. Não declare os breakpoints listados no briefing como validados.
+O Playwright usa um servidor local na porta 4174 e cria e remove um SQLite temporário. A suíte cadastra somente os produtos usados nos testes. Para usar um Chromium já instalado, defina `KORE_CHROMIUM_EXECUTABLE` com o caminho do executável.
 
-Para smoke test manual local, rode `npm run dev -- --state-dir .local/smoke`, abra a loja e o painel, confira a navegação e encerre o servidor. Use dados fictícios e não envie notificações externas. Um fluxo browser automatizado deve ser adicionado quando houver navegador disponível e ambiente isolado.
+- Desktop: catálogo e aplicação, carrinho antes do login, cadastro, CEP e retirada gratuita, revisão após mudança de preço, reserva de estoque, Pix simulado, webhook repetido e consulta do pedido na conta.
+- Celular emulado: pedido de fornecedor sem cobrança e cancelamento na conta.
+- Layout: página inicial, conta e carrinho a 320, 390, 768, 1440 e 1920 px, com verificação do atalho para o conteúdo pelo teclado.
+
+O [checklist de produção](PRODUCTION_CHECKLIST.md) ainda exige Cloudflare de homologação, provedores externos, concorrência de estoque no D1, restauração e avaliação completa de acessibilidade.
 
 ## Integrações
 
