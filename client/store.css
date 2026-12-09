@@ -1,10 +1,10 @@
 .storefront { min-height: 100vh; background: #f8f8fb; color: #171c32; }
 .store-skip { position: fixed; z-index: 20; top: 10px; left: 12px; padding: 10px 14px; transform: translateY(-160%); border-radius: 6px; background: #fff; color: #171c32; }
 .store-skip:focus { transform: none; }
-.store-header-inner { max-width: 1440px; gap: clamp(18px, 4vw, 54px); }
+.store-header-inner { max-width: 1440px; flex-wrap: wrap; column-gap: clamp(18px, 4vw, 54px); row-gap: 0; }
 .store-brand { gap: 13px; }
 .store-brand span { color: #c4c9df; font-size: .8rem; padding-left: 13px; border-left: 1px solid #383e60; }
-.store-contact { margin-left: auto; }
+.store-header-actions { display: flex; align-items: center; gap: 10px; margin-left: auto; padding-block: 6px; }
 .store-main { max-width: 1440px; min-height: 65vh; margin: auto; padding: 28px var(--page-gutter) 64px; }
 .store-hero { position: relative; isolation: isolate; display: grid; align-items: center; min-height: 320px;
   padding: clamp(24px, 5vw, 64px); overflow: hidden; border-radius: var(--radius); background: var(--brand-navy); }
@@ -189,7 +189,7 @@
   .store-filter-row.expanded { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); }
 }
 @media (max-width: 620px) {
-  .store-header-inner { min-height: 60px; gap: clamp(9px, 3vw, 16px); }
+  .store-header-inner { min-height: 60px; column-gap: clamp(9px, 3vw, 16px); }
   .store-brand span { display: none; }
   .store-brand .kore-brand { width: 86px; }
   .store-header .masthead-nav { gap: clamp(9px, 3vw, 13px); }

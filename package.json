@@ -10,6 +10,7 @@
     "dev": "node scripts/dev.mjs",
     "build": "node scripts/build.mjs",
     "check": "node scripts/check.mjs",
+    "check:browser": "playwright test tests/storefront.spec.mjs --workers=1 --output=.local/browser-results",
     "diagnose": "node scripts/diagnose.mjs"
   },
   "dependencies": {
@@ -24,6 +25,7 @@
     "sql.js": "^1.17.0"
   },
   "devDependencies": {
+    "@playwright/test": "^1.65.2",
     "esbuild": "^0.25.0"
   }
 }

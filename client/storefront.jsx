@@ -365,7 +365,7 @@ function Storefront() {
           <a className={!privacy && !isCart && !isCheckout && !isAccount ? 'active' : undefined} href="/#catalog-title">Catálogo</a>
           <a href="/#compatibilidade">Compatibilidade</a>
         </nav>
-        <div style={{ marginLeft: 'auto', display: 'flex', alignItems: 'center', gap: 10 }}>
+        <div className="store-header-actions">
           <a className="mode-pill" href="/carrinho" aria-label="Carrinho de compras">
             <ShoppingCart size={16}/><span>Carrinho ({cart.itemCount || 0})</span>
           </a>

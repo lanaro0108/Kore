@@ -621,6 +621,10 @@ export async function handleStoreCustomerApi(request, env, owner, { demo = false
     const cartDetails = await computeCartDetails(db, owner, cart?.id);
     if (!cartDetails.items.length) throw new InputError('Seu carrinho está vazio.');
     if (cartDetails.hasUnavailable) throw new InputError('Remova os itens indisponíveis antes de continuar.', 409);
+    if (body.expectedSubtotal != null && body.expectedSubtotal !== cartDetails.subtotal) {
+      return Response.json({ code: 'checkout_review_changed', error: 'O valor dos itens mudou. Confira o novo total e confirme o pedido novamente.' },
+        { status: 409, headers: privateHeaders });
+    }
 
     const cpf = normalizeCpf(body.cpf || session.cpf);
     const phone = normalizePhone(body.phone || session.phone);
@@ -649,8 +653,13 @@ export async function handleStoreCustomerApi(request, env, owner, { demo = false
       hasSupplierItems: cartDetails.hasSupplierItems,
       isDemo: demo,
     });
-    const selectedOption = quote.options.find(opt => opt.id === body.shippingOptionId) || quote.options[0];
-    if (!selectedOption) throw new InputError('Selecione uma opção de entrega.');
+    const selectedOption = body.shippingOptionId
+      ? quote.options.find(opt => opt.id === body.shippingOptionId)
+      : quote.options[0];
+    if (!selectedOption || (body.expectedFreight != null && body.expectedFreight !== selectedOption.freightCents)) {
+      return Response.json({ code: 'checkout_review_changed', error: 'As opções ou o valor do frete mudaram. Confira a cotação atualizada e confirme o pedido novamente.' },
+        { status: 409, headers: privateHeaders });
+    }
 
     if (selectedOption.id === 'manual-quote') {
       throw new InputError('O frete ainda não tem valor confirmado. Configure uma cotação ou selecione a retirada antes de pagar.', 409);

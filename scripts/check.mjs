@@ -379,6 +379,42 @@ try {
   assert.equal(ownCatalog.total, 1);
   assert.equal(ownCatalog.items[0].availability, 'own');
   assert.equal(Object.hasOwn(ownCatalog.items[0], 'ownStock'), false);
+
+  const checkoutEnv = { KORE_ENV: 'test', KORE_PAYMENT_PROVIDER: 'sandbox', KORE_FLAT_FREIGHT_CENTS: '400' };
+  const checkoutCustomer = await storeRequest('/api/store/auth/register', { method: 'POST', status: 201, env: checkoutEnv, body: {
+    name: 'Cliente Checkout', email: 'checkout@example.test', password: 'Senha-Forte-Checkout!', privacyAccepted: true,
+  } });
+  const checkoutSession = {
+    env: checkoutEnv,
+    cookie: checkoutCustomer.response.headers.get('set-cookie').match(/kore_customer_session=([^;,]+)/)[0],
+    csrf: checkoutCustomer.payload.csrfToken,
+  };
+  await storeRequest('/api/store/cart', { ...checkoutSession, method: 'POST', body: { action: 'add', productId: 'own-product', quantity: 1 } });
+  const checkoutBody = {
+    idempotencyKey: 'checkout-review-test', cpf: '529.982.247-25', phone: '11987654321',
+    address: { recipientName: 'Cliente Checkout', zipcode: '01001-000', street: 'Rua de Teste', number: '10', district: 'Centro', city: 'São Paulo', state: 'SP' },
+    shippingOptionId: 'flat-rate', expectedFreight: 400, expectedSubtotal: 8800, paymentMethod: 'pix',
+  };
+  const checkout = (body, status, env = checkoutEnv) => storeRequest('/api/store/checkout', { ...checkoutSession, method: 'POST', status, body, env });
+  for (const changed of [{ expectedSubtotal: 8700 }, { expectedFreight: 300 }, { shippingOptionId: 'me-unavailable' }]) {
+    const review = await checkout({ ...checkoutBody, ...changed }, 409);
+    assert.equal(review.payload.code, 'checkout_review_changed');
+  }
+  const manualFreight = await checkout({ ...checkoutBody, shippingOptionId: 'manual-quote', expectedFreight: 0 }, 409,
+    { KORE_ENV: 'test', KORE_PAYMENT_PROVIDER: 'sandbox' });
+  assert.match(manualFreight.payload.error, /frete ainda não tem valor confirmado/);
+  const checkoutOrders = () => db.prepare('SELECT COUNT(*) AS count FROM orders WHERE customer_id = ?')
+    .bind(checkoutCustomer.payload.customer.id).first();
+  assert.equal((await checkoutOrders()).count, 0);
+  assert.equal((await db.prepare("SELECT reserved_stock AS reserved FROM products WHERE owner = ? AND id = 'own-product'").bind(storeOwner).first()).reserved, 0);
+  const checkedOut = await checkout(checkoutBody, 201);
+  assert.equal(checkedOut.payload.order.total, 9200);
+  assert.equal(checkedOut.payload.payment.amount, 9200);
+  assert.equal((await checkout(checkoutBody, 200)).payload.deduplicated, true);
+  assert.equal((await checkoutOrders()).count, 1);
+  await storeRequest(`/api/store/account/orders/${checkedOut.payload.order.number}/cancel`, { ...checkoutSession, method: 'POST', body: {} });
+  assert.equal((await db.prepare("SELECT reserved_stock AS reserved FROM products WHERE owner = ? AND id = 'own-product'").bind(storeOwner).first()).reserved, 0);
+
   assert.equal((await publicRequest('/api/store/catalog?availability=confirm')).payload.total, 0);
   assert.equal((await publicRequest('/api/store/catalog?make=Honda&model=CG+160&version=Fan&year=2016')).payload.total, 1);
   assert.equal((await publicRequest('/api/store/catalog?make=Honda&model=CG+160&version=Fan&year=2020')).payload.total, 1);
