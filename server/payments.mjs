@@ -865,7 +865,7 @@ export async function handleAdminFinance(request, db, env, ctx) {
     const [refunds, reconciliations, webhooks] = await db.batch([
       db.prepare(
         `SELECT r.*, o.number AS orderNumber FROM refunds r JOIN orders o ON o.owner = r.owner AND o.id = r.order_id
-         WHERE r.owner = ? ORDER BY r.created_at DESC LIMIT 100`,
+         WHERE r.owner = ? ORDER BY (r.status='pending') DESC, r.created_at DESC LIMIT 100`,
       ).bind(ctx.owner),
       db.prepare(
         `SELECT rec.*, o.number AS orderNumber FROM reconciliations rec JOIN orders o ON o.owner = rec.owner AND o.id = rec.order_id
@@ -911,6 +911,35 @@ export async function handleAdminFinance(request, db, env, ctx) {
     });
     await recordAudit(db, ctx, 'payment.confirmManual', 'payment', paymentId, res);
     return Response.json({ ok: true, ...res }, { headers: noStore });
+  }
+
+  if (body.action === 'refund.review') {
+    const refundId = id(body.refundId);
+    const reference = str(body.reference, 'protocolo do provedor', 100, true);
+    if (!['failed','completed'].includes(body.outcome) || reference.length < 5 || body.confirmed !== true)
+      throw new InputError('Confira o resultado e informe o protocolo do provedor.');
+    const row = await db.prepare(`SELECT r.*, p.amount AS original, p.status AS paymentStatus
+      FROM refunds r JOIN payments p ON p.owner=r.owner AND p.id=r.payment_id
+      WHERE r.owner=? AND r.id=? AND r.status='pending' AND r.created_at<=?`)
+      .bind(ctx.owner,refundId,new Date(Date.now()-120000).toISOString()).first();
+    if (!row) throw new InputError('Estorno já revisado ou ainda em processamento. Aguarde dois minutos.',409);
+    if (body.outcome === 'failed' && row.paymentStatus === 'refunded')
+      throw new InputError('O provedor já confirmou o estorno integral.',409);
+    const claimed = await db.prepare(`UPDATE refunds SET status=?,provider_refund_id=?,updated_at=?
+      WHERE owner=? AND id=? AND status='pending' AND NOT EXISTS
+      (SELECT 1 FROM refunds WHERE owner=? AND payment_id=? AND provider_refund_id=? AND id<>?)`)
+      .bind(body.outcome,reference,now,ctx.owner,refundId,ctx.owner,row.payment_id,reference,refundId).run();
+    if (!claimed.meta.changes) throw new InputError('Protocolo já utilizado ou revisão concluída.',409);
+    await recordAudit(db,ctx,'refund.review','refund',refundId,{ outcome:body.outcome,reference });
+    if (body.outcome === 'completed') {
+      const payment = await db.prepare('SELECT * FROM payments WHERE owner=? AND id=?').bind(ctx.owner,row.payment_id).first();
+      const { total } = await db.prepare("SELECT sum(amount) AS total FROM refunds WHERE owner=? AND payment_id=? AND status='completed'")
+        .bind(ctx.owner,row.payment_id).first();
+      if (payment.status !== 'refunded') await applyPaymentStatusTransition(db,env,payment,
+        total >= payment.amount ? 'refunded' : 'partially_refunded',
+        { actor: ctx.userId || ctx.identity, reason:'Conferência de estorno no provedor', rawPayload:{refundId} });
+    }
+    return Response.json({ok:true},{headers:noStore});
   }
 
   if (body.action === 'payment.refund') {

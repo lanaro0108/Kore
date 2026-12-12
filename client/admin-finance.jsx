@@ -22,6 +22,7 @@ export function Finance({ mode, canWrite, onRefreshParent }) {
   const [methodFilter, setMethodFilter] = useState('');
   const [statusFilter, setStatusFilter] = useState('');
   const [busy, setBusy] = useState(false);
+  const [review, setReview] = useState(null);
   const [refundTarget, setRefundTarget] = useState(null);
   const [loading, setLoading] = useState(true);
   const [from, setFrom] = useState('');
@@ -63,21 +64,43 @@ export function Finance({ mode, canWrite, onRefreshParent }) {
       setRev(v => v + 1);
       onRefreshParent?.();
     } catch (err) {
-      if (body.action === 'payment.refund') throw err;
+      if (['payment.refund','refund.review'].includes(body.action)) throw err;
       setError(err.message);
     }
     finally { setBusy(false); }
   }
 
-  function exportCsv() {
+  async function exportAll() {
+    setBusy(true);
+    setError('');
+    try {
+      const all = [];
+      for (let current = 1; current <= finance.pages; current++) {
+        const params = new URLSearchParams({mode,from,to,page:current,provider,method:methodFilter,status:statusFilter,q:search});
+        const response = await apiFetch('/api/finance?' + params);
+        if (!response.ok) throw new Error('Falha ao consultar o histórico. Tente novamente.');
+        const report = await response.json();
+        if (JSON.stringify(report.stats) !== JSON.stringify(finance.stats)) {
+          throw new Error('Os pagamentos mudaram. Atualize os filtros antes de exportar.');
+        }
+        all.push(...report.payments);
+      }
+      if (all.length !== finance.stats.total || new Set(all.map(p=>p.id)).size !== all.length)
+        throw new Error('Histórico alterado durante a exportação. Atualize a página.');
+      exportCsv(all);
+    } catch (err) { setError(err.message); }
+    finally { setBusy(false); }
+  }
+
+  function exportCsv(records) {
     const safe = v => /^[\s]*[=+@-]/.test(String(v)) ? "'" + v : String(v ?? '');
     const cell = v => '"' + safe(v).replaceAll('"', '""') + '"';
     const headers = ['Pedido', 'Cliente', 'Método', 'Provedor', 'ID Provedor', 'Status', 'Bruto (R$)', 'Taxa (R$)', 'Líquido (R$)', 'Data'];
-    const rows = payments.map(p => [
+    const rows = records.map(p => [
       p.orderNumber, p.customerName, methodLabels[p.method] || p.method, p.provider, p.provider_payment_id,
       paymentStatusMeta[p.status]?.label || p.status, (p.amount / 100).toFixed(2).replace('.', ','),
       ((p.fee_amount || 0) / 100).toFixed(2).replace('.', ','), (p.net_amount / 100).toFixed(2).replace('.', ','),
-      p.created_at.slice(0, 10),
+      new Date(Date.parse(p.created_at)-10800000).toISOString().slice(0,10),
     ]);
     const csv = '\uFEFF' + [headers, ...rows].map(r => r.map(cell).join(';')).join('\r\n');
     const href = URL.createObjectURL(new Blob([csv], { type: 'text/csv;charset=utf-8' }));
@@ -97,8 +120,8 @@ export function Finance({ mode, canWrite, onRefreshParent }) {
         {canWrite && <button className="button button-secondary" disabled={busy} onClick={() => action({ action: 'payment.reconcile' })}>
           <RefreshCw size={16}/>Conciliar pendentes
         </button>}
-        <button className="button button-primary" disabled={loading || !payments.length} onClick={exportCsv}>
-          <Download size={16}/>CSV desta página
+        <button className="button button-primary" disabled={busy || loading || !payments.length} onClick={exportAll}>
+          <Download size={16}/>Exportar CSV filtrado
         </button>
       </>}
     />
@@ -199,7 +222,7 @@ export function Finance({ mode, canWrite, onRefreshParent }) {
     </section>}
 
     {tab === 'refunds' && <section className="panel listing">
-      {(finance?.refunds || []).length ? <DataTable label="Estornos" headers={['Pedido', 'Valor', 'Motivo', 'Status', 'Solicitado por', 'Data']}>
+      {(finance?.refunds || []).length ? <DataTable label="Estornos" headers={['Pedido', 'Valor', 'Motivo', 'Status', 'Solicitado por', 'Data', 'Conferência']}>
         {finance.refunds.map(r => (
           <tr key={r.id}>
             <td><strong>{r.orderNumber}</strong></td>
@@ -208,6 +231,7 @@ export function Finance({ mode, canWrite, onRefreshParent }) {
             <td><Tag tone={r.status === 'completed' ? 'green' : 'red'}>{r.status}</Tag></td>
             <td>{r.requested_by}</td>
             <td className="no-wrap">{dayLabel(r.created_at.slice(0, 10))}</td>
+            <td>{canWrite && r.status === 'pending' ? <button className="button button-secondary" onClick={() => setReview(r)}>Conferir</button> : r.provider_refund_id || '—'}</td>
           </tr>
         ))}
       </DataTable> : <Empty title="Nenhum estorno efetuado" description="Estornos parciais e totais são registrados aqui."/>}
@@ -229,6 +253,7 @@ export function Finance({ mode, canWrite, onRefreshParent }) {
       </DataTable> : <Empty icon={ShieldAlert} title="Nenhum webhook recebido" description="As notificações assinadas dos provedores aparecerão aqui."/>}
     </section>}
 
+    {review && <RefundReview row={review} close={() => setReview(null)} action={action}/>}
     {refundTarget && <RefundDialog payment={refundTarget} onClose={() => setRefundTarget(null)} onSubmit={async (amount, reason) => {
       await action({ action: 'payment.refund', paymentId: refundTarget.id, requestId: refundTarget.requestId, amount, reason });
       setRefundTarget(null);
@@ -260,6 +285,36 @@ function RefundDialog({ payment, onClose, onSubmit }) {
         <button type="button" className="button button-secondary" onClick={onClose}>Voltar</button>
         <button type="submit" className="button button-primary" disabled={busy}>Confirmar estorno</button>
       </footer>
+    </form>
+  </Dialog>;
+}
+
+
+function RefundReview({ row, close, action }) {
+  const [error,setError] = useState('');
+  const [busy,setBusy] = useState(false);
+  return <Dialog title={'Conferir estorno · ' + row.orderNumber} onClose={close} busy={busy}>
+    <form onSubmit={async e => {
+      e.preventDefault();
+      const data = new FormData(e.currentTarget);
+      setBusy(true);
+      try {
+        await action({action:'refund.review',refundId:row.id,reference:data.get('reference'),
+          outcome:data.get('outcome'),confirmed:data.has('confirmed')});
+        close();
+      } catch (err) { setError(err.message); setBusy(false); }
+    }}>
+      <fieldset className="form-body" disabled={busy}>
+        <p>Confira {money(row.amount)} no extrato do provedor. Esta ação atualiza apenas o registro local. Se ainda estiver em análise, feche sem salvar.</p>
+        <label className="form-field">Protocolo da operação<input required name="reference" minLength={5} maxLength={100}/></label>
+        <label className="form-field">Resultado confirmado<select required name="outcome" defaultValue="">
+          <option value="">Selecione</option><option value="completed">Estorno concluído</option>
+          <option value="failed">Estorno recusado definitivamente</option></select></label>
+        <label><input required type="checkbox" name="confirmed"/> Conferi o pedido, o valor e o protocolo no provedor.</label>
+        <InlineError message={error}/>
+      </fieldset>
+      <footer className="dialog-footer"><button type="button" className="button button-secondary" onClick={close}>Cancelar</button>
+        <button disabled={busy} className="button button-primary">Registrar conferência</button></footer>
     </form>
   </Dialog>;
 }

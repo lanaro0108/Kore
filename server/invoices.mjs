@@ -538,7 +538,7 @@ export async function handleOrderInvoice(request, env, owner, mode) {
   const row = await loadOrderInvoice();
   const creds = config(env, environment);
   const configured = mode === 'live' && creds.ready && (!row?.issuer || row.issuer === creds.issuer);
-  const canSend = configured && environment === settings.environment && orderPaid.has(order.paymentStatus) && order.orderStatus !== 'cancelled';
+  const canSend = configured && environment === settings.environment && orderPaid.has(order.paymentStatus) && ['confirmed','preparing','shipped','delivered'].includes(order.orderStatus);
 
   const output = current => Response.json({
     invoice: details(current),
@@ -602,7 +602,7 @@ export async function handleOrderInvoice(request, env, owner, mode) {
       throw new InputError('Configure o emissor neste ambiente para autorizar a NF-e.', 409);
     }
     if (!editable.has(row.status)) throw new InputError('Esta nota já foi enviada ou autorizada.', 409);
-    if (!orderPaid.has(order.paymentStatus)) throw new InputError('Confirme o pagamento do pedido primeiro.', 409);
+    if (!canSend) throw new InputError('Confirme o pedido e o pagamento primeiro.', 409);
     if (body.revision !== row.revision) throw new InputError('A nota mudou. Reabra e revise o rascunho.', 409);
 
     const payload = buildNfePayload(JSON.parse(row.draft), orderItems, creds, environment);
@@ -638,7 +638,7 @@ export async function handleOrderInvoice(request, env, owner, mode) {
     try { response = await provider(creds, '/v2/nfe/' + row.reference, { justificativa }, 'DELETE'); }
     catch { throw new InputError('Não foi possível cancelar a nota no emissor agora.', 502); }
     const parsed = await response.json().catch(() => ({}));
-    if (!response.ok && parsed?.status !== 'cancelado') {
+    if (!response.ok || parsed?.status !== 'cancelado') {
       throw new InputError(parsed?.mensagem || 'O emissor recusou o cancelamento da NF-e.', 422);
     }
     await db.batch([
@@ -660,8 +660,8 @@ export async function downloadOrderInvoiceForCustomer(db, env, owner, orderNumbe
     .bind(owner, orderNumber, customerId).first();
   if (!order) throw new InputError('Pedido não encontrado.', 404);
   const row = await db.prepare(
-    `SELECT * FROM order_invoices WHERE owner = ? AND order_id = ? AND status = 'authorized' ORDER BY updated_at DESC LIMIT 1`,
-  ).bind(owner, order.id).first();
+    `SELECT * FROM order_invoices WHERE owner = ? AND order_id = ? AND status = 'authorized' AND environment = ? ORDER BY updated_at DESC LIMIT 1`,
+  ).bind(owner, order.id, fiscalInfo(env,'live').environment).first();
   if (!row) throw new InputError('Nota fiscal autorizada não encontrada para este pedido.', 404);
   const creds = config(env, row.environment);
   if (!creds.ready) throw new InputError('Documento indisponível no momento.', 503);

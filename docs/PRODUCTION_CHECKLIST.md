@@ -10,7 +10,7 @@ Estados usados: Implementado e validado; Implementado e testado localmente; Impl
 | Acesso administrativo e MFA | Aguardando configuração de infraestrutura | JWT Access validado no adaptador; teste de header interno forjado. | Administrador Cloudflare | Access policy/MFA remotos não conferidos | Restringir hostname admin a grupo aprovado e exigir MFA. |
 | D1, R2, DNS e hostnames | Aguardando configuração de infraestrutura | Wrangler gerado localmente; bindings são opcionais até build comercial. | DevOps | Recursos e domínio externos | Criar recursos staging, validar TLS/DNS/Access e backup. |
 | Conta e checkout no browser | Implementado e testado localmente | scripts/browser.py | QA | Sandbox externo | Validar checkout hospedado e provedores. |
-| Estoque simultâneo da última unidade | Implementado e testado localmente | Reserva com atualização condicional/estado D1; não há cenário de duas sessões browser no check. | QA/Engenharia | Concorrência remota não reproduzida | Adicionar teste concorrente de ponta a ponta contra D1 isolado. |
+| Estoque simultâneo da última unidade | Implementado e testado localmente | D1 emulado com oito tentativas para uma unidade. Repetir em homologação remota. | QA/Engenharia | Concorrência remota não reproduzida | Adicionar teste concorrente de ponta a ponta contra D1 isolado. |
 | Mercado Pago | Aguardando credenciais | Código para assinatura, consulta, idempotência e conciliação; mocks em `scripts/check.mjs`. | Financeiro/Engenharia | Credenciais sandbox e contrato | Validar Pix/cartão, webhooks, duplicidade, atraso e estorno em sandbox. |
 | Asaas | Aguardando homologação externa | Pix implementado; cartão bloqueado até tokenização; busca por referência e teste mock de recuperação sem POST de cobrança duplicada. | Financeiro/Engenharia | Conta sandbox e webhook real | Testar Pix, falha de resposta, retry, callbacks, overdue e status pago tardio. |
 | Pagamentos reais | Aguardando decisão comercial | `KORE_PAYMENT_PROVIDER` seleciona provedor; boleto não está habilitado. | Direção/Financeiro | Método, taxas e contrato ainda não aprovados | Escolher um provedor e métodos permitidos antes de preencher produção. |
@@ -20,7 +20,7 @@ Estados usados: Implementado e validado; Implementado e testado localmente; Impl
 | Retenção e privacidade | Aguardando validação contábil | Exportação/anonimização e proteção parcial descritas em `PRIVACY.md`. | Empresa/Privacidade/Jurídico | Bases, prazo fiscal e avisos não aprovados | Aprovar aviso, retenção, solicitações e tratamento de e-mails. |
 | Backup e restauração | Aguardando configuração de infraestrutura | Procedimento de export descrito; sem backup/restore remoto executado. | DevOps | Plano e cofre de chaves | Testar restauração de D1, R2 e chave em ambiente separado. |
 | Catálogo e conteúdo comercial | Aguardando decisão comercial | Produto e compatibilidade dependem de dados cadastrados; não foram inventados. | Operação/Comercial | Preços, aplicações, fotos, termos e disponibilidade reais | Revisar SKU/OEM/aplicações, estoque, dimensões, fotos e textos. |
-| QA de responsividade/acessibilidade | Implementado e testado localmente | Chromium, 9 telas e 8 dimensões, Lighthouse da vitrine | QA | Dispositivos físicos | Testar outros navegadores e leitor de tela. |
+| QA de responsividade/acessibilidade | Implementado e testado localmente | Chromium e Firefox, 9 telas e 8 dimensões, Lighthouse da vitrine | QA | Dispositivos físicos | Testar outros navegadores e leitor de tela. |
 
 ## Critério para sair de NO-GO
 

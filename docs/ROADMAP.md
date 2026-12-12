@@ -17,7 +17,7 @@ Esses itens têm graus diferentes de teste. Código local não comprova integra�
 | Bloqueio de lançamento | Configurar chaves, D1/R2, Access/MFA, hostnames e Cron; migrar registros pessoais existentes; confirmar backups e recuperação. | Checklist externo com responsáveis e evidência de ambiente de homologação. |
 | Alta | Homologar um provedor financeiro escolhido e todos os fluxos de notificação. | Compra sandbox, webhook duplicado/inválido, reconciliação, chargeback/estorno investigados e evidência do provedor. |
 | Alta | Homologar Focus NFe e operação fiscal. | Dados, CFOP/NCM/tributação e venda/pedido revisados pela contabilidade; testes em homologação autorizados. |
-| Alta | Ampliar o E2E Chromium para outros navegadores e aparelhos. | Playwright ou navegador disponível; compra ponta a ponta em ambiente isolado e resoluções acordadas documentadas. |
+| Alta | Validar Safari e aparelhos físicos após Chromium e Firefox. | Playwright ou navegador disponível; compra ponta a ponta em ambiente isolado e resoluções acordadas documentadas. |
 | Média | Tratar falhas permanentes após as tentativas automáticas. | Procedimento e UX de nova tentativa que não retenham tokens em claro e documentem duplicidade residual do provedor. |
 | Média | Aprovar política comercial, conteúdo da loja, catálogo e política de privacidade. | Responsável da empresa valida preços, estoque, compatibilidade, frete, prazos, textos e retenção. |
 

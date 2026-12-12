@@ -13,7 +13,7 @@ with ExitStack() as stack:
     stack.callback(server.terminate)
     assert any('Loja KORE em' in line for line in server.stdout)
     pw=stack.enter_context(sync_playwright())
-    browser=pw.chromium.launch(executable_path=os.environ.get('CHROMIUM_PATH') or shutil.which('chromium'),args=['--no-proxy-server'])
+    browser=pw.firefox.launch() if os.getenv('QA_BROWSER')=='firefox' else pw.chromium.launch(executable_path=os.environ.get('CHROMIUM_PATH') or shutil.which('chromium'),args=['--no-proxy-server'])
     stack.callback(browser.close)
     page=browser.new_page(base_url=base)
     page.set_default_timeout(4000)
@@ -43,6 +43,8 @@ with ExitStack() as stack:
     account=request('/api/store/auth/register',dict(name='Cliente Local',email='qa@example.test',cpf='52998224725',phone='11987654321',password='Senha-Forte-Local-2026!',privacyAccepted=True))
     request('/api/store/account/addresses',dict(label='Casa',recipientName='Cliente Local',zipcode='01001000',street='Rua Teste',number='10',district='Centro',city='Sao Paulo',state='SP',isDefault=True),account['csrfToken'])
     page.goto('/')
+    page.locator('.store-skip').wait_for(state='attached')
+    page.bring_to_front()
     page.keyboard.press('Tab')
     assert page.locator(':focus').get_attribute('href')=='#store-main'
     page.get_by_label('Buscar peças').fill('QA-001')
@@ -91,6 +93,9 @@ with ExitStack() as stack:
     page.get_by_text('Bruto capturado').wait_for()
     page.get_by_text(pay['orderNumber']).first.wait_for()
     inspect('admin')
+    with page.expect_download() as export:
+        page.get_by_text('Exportar CSV filtrado').click()
+    assert pay['orderNumber'] in export.value.path().read_text(encoding='utf-8-sig')
     search=page.locator('.finance-filters input').first
     search.fill('sem-pedido-qa')
     page.get_by_text('Nenhum pagamento registrado').wait_for()
@@ -108,18 +113,28 @@ with ExitStack() as stack:
     # A supplier-dependent order must remain uncharged until staff confirm the item.
     request('/api/workspace?mode=live',dict(action='supplier.create',data=dict(name='Fornecedor QA',status='active'),requestId='supplier-qa'))
     csrf=account['csrfToken']
+    extra=dict(name='Filtro QA',sku='MIX-02',status='active',salePrice=1450)
+    request('/api/workspace?mode=live',dict(action='product.create',data=extra,requestId='mix-item'))
+    request('/api/workspace?mode=live',dict(action='product.update',data=dict(extra,id='mix-item',ownStock=2,storeEnabled=True),requestId='mix-update'))
+    request('/api/store/cart',dict(action='add',productId='mix-item',quantity=1),csrf)
     basket=request('/api/store/cart',dict(action='add',productId='qa-product',quantity=3),csrf)
+    assert len(basket['items'])==2
     assert basket['requiresSupplierConfirmation']
     review=[[i['productId'],i['quantity'],i['unitPrice'],i['fulfillmentSource']] for i in basket['items']]
     second=request('/api/store/checkout',dict(payload,reviewedItems=review,reviewedTotal=basket['subtotal'],idempotencyKey='qa-supplier'),csrf)
     assert second['order']['orderStatus']=='awaiting_confirmation' and not second['payment']
     path='/api/store/account/orders/'+second['order']['number']
-    item=request(path)['items'][0]
+    item=next(i for i in request(path)['items'] if i['fulfillmentSource']!='own_stock')
     request('/api/orders?mode=live',dict(action='order.confirmSupplier',orderId=second['order']['id'],itemId=item['id'],supplierId='supplier-qa',unitCost=100))
     page.goto('/pedido/'+second['order']['number'])
     page.get_by_text('Gerar Pix').click()
     page.get_by_text('Copiar Pix').wait_for()
-    assert len(request(path)['payments'])==1
+    mix=request(path)['payments']
+    assert len(mix)==1 and mix[0]['amount']==27850
+    request('/api/finance?mode=live',dict(action='payment.confirmManual',paymentId=mix[0]['id']))
+    assert request(path)['order']['orderStatus']=='confirmed'
+    products=request('/api/workspace?mode=live')['products']
+    assert next(i for i in products if i['id']=='mix-item')['ownStock']==1
     assert not errors,errors
     assert not overflow,overflow
     print('OK: compra, reenvio, pagamento, expedição, rastreio e painel')

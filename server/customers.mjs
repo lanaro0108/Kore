@@ -944,8 +944,8 @@ export async function handleStoreCustomerApi(request, env, owner, { demo = false
         ).bind(owner, order.id),
         db.prepare(
           `SELECT status, number, access_key AS accessKey, xml_path AS xmlPath, danfe_path AS danfePath, environment
-           FROM order_invoices WHERE owner = ? AND order_id = ? AND status = 'authorized' ORDER BY updated_at DESC LIMIT 1`,
-        ).bind(owner, order.id),
+           FROM order_invoices WHERE owner = ? AND order_id = ? AND status = 'authorized' AND environment = ? ORDER BY updated_at DESC LIMIT 1`,
+        ).bind(owner, order.id, env.FOCUS_NFE_ENV === 'producao' ? 'producao' : 'homologacao'),
         db.prepare(
           `SELECT id, reason, status, resolution_notes AS resolutionNotes, refund_amount AS refundAmount, created_at AS createdAt
            FROM order_returns WHERE owner = ? AND order_id = ? ORDER BY created_at DESC`,

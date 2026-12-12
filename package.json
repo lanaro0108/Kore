@@ -13,7 +13,9 @@
     "diagnose": "node scripts/diagnose.mjs",
     "test:e2e": "python scripts/browser.py",
     "test:commerce": "node scripts/commercial-check.mjs",
-    "test:all": "npm run build && npm run check && npm run test:commerce && npm run test:e2e"
+    "test:all": "npm run build && npm run check && npm run test:commerce && npm run test:e2e",
+    "test:d1": "node scripts/d1-check.mjs",
+    "check:staging": "node scripts/diagnose.mjs --staging"
   },
   "dependencies": {
     "@fontsource-variable/inter": "^5.2.5",

@@ -60,3 +60,17 @@ add('Logistics', logisticsReady ? 'configured' : 'incomplete', 'Melhor Envio', '
 console.log('KORE configuration diagnosis (secret values are not displayed)');
 for (const row of checks) console.log(`${row.status.padEnd(12)} ${row.area.padEnd(12)} ${row.item} — ${row.note}`);
 console.log('Connectivity, vendor approval, MFA policy, and Cron activation require checks in the corresponding external dashboards.');
+
+if (process.argv.includes('--staging')) {
+  const issues = checks.filter(item => item.status !== 'configured').map(item => item.item);
+  if (env.KORE_STORE_INDEX === '1') issues.push('Desativar indexação da homologação');
+  if (env.KORE_ADMIN_HOST && env.KORE_ADMIN_HOST === env.KORE_STORE_HOST) issues.push('Separar host administrativo e loja');
+  if (env.FOCUS_NFE_ENV === 'producao' || env.MELHOR_ENVIO_ENV === 'producao' ||
+      (provider === 'asaas' && env.ASAAS_ENV === 'producao') ||
+      (provider === 'mercadopago' && !env.MP_ACCESS_TOKEN?.startsWith('TEST-')))
+    issues.push('Usar somente integrações de teste');
+  if (issues.length) {
+    console.error('Homologação bloqueada. Conferir ' + issues.join(', ') + '.');
+    process.exitCode = 1;
+  } else console.log('Configuração local preenchida. Confirmar contas sandbox, destinatários de teste e conectividade antes de operar.');
+}
