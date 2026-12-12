@@ -1,5 +1,7 @@
 # Relatório de entrega — KORE
 
+> Registro histórico. Consulte a [validação de 12/12/2026](VALIDACAO_LOCAL.md) para o estado posterior dos testes e das notificações.
+
 **Data:** 08/12/2026  
 **Base:** branch `main`, commit inicial `9b9593d953fceedb5a323b1f252b2f19243cae62`  
 **Decisão:** **NO-GO para cobrança, emissão fiscal ou operação comercial em produção.**

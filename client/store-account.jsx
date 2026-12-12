@@ -181,6 +181,7 @@ export function OrderDetailView({ orderNumber, auth, onBack }) {
 
   const { order, items, payments, shipments, shipmentEvents, invoice, history, returns } = detail;
   const activePayment = payments[0] || null;
+  const paidReview = order.orderStatus === 'pending_payment' && order.paymentStatus === 'paid';
 
   return <section className="store-account-section">
     <button type="button" className="store-back" onClick={onBack}><ArrowLeft size={16}/>Voltar aos pedidos</button>
@@ -188,7 +189,7 @@ export function OrderDetailView({ orderNumber, auth, onBack }) {
       <div style={{ display: 'flex', justifyContent: 'space-between', flexWrap: 'wrap', gap: 12 }}>
         <div>
           <span className="store-eyebrow">PEDIDO {order.number}</span>
-          <h2 style={{ marginTop: 4 }}>{orderStatusLabel[order.orderStatus] || order.orderStatus}</h2>
+          <h2 style={{ marginTop: 4 }}>{paidReview ? 'Pagamento recebido em revisão' : orderStatusLabel[order.orderStatus] || order.orderStatus}</h2>
           <p className="muted">Realizado em {dayLabel(order.orderedDay)} · Total {money(order.total)}</p>
         </div>
         <button type="button" className="button button-secondary" onClick={() => setRev(v => v + 1)}><RefreshCw size={15}/>Atualizar</button>
@@ -202,16 +203,29 @@ export function OrderDetailView({ orderNumber, auth, onBack }) {
         </div>
       )}
 
-      {activePayment && order.orderStatus === 'pending_payment' && activePayment.status === 'pending' && (
+      {paidReview && <p role="status">Recebemos o pagamento. Aguarde a conferência da loja antes da expedição.</p>}
+      {!paidReview && order.orderStatus === 'pending_payment' && (!activePayment || activePayment.status === 'failed') &&
+        <section className="panel" style={{ padding: 16, marginTop: 16 }}>
+          <h3>Concluir pagamento de {money(order.total)}</h3>
+          {detail.paymentMethods?.length ? detail.paymentMethods.map(method =>
+            <button type="button" className="store-button" key={method} disabled={busy}
+              onClick={() => post('/api/store/account/orders/' + encodeURIComponent(order.number) + '/pay',
+                { paymentMethod: method, idempotencyKey: 'resume-' + crypto.randomUUID() })}>
+              {method === 'pix' ? 'Gerar Pix' : method === 'credit_card' ? 'Pagar com crédito' : 'Pagar com débito'}
+            </button>) : <p>Pagamento indisponível no momento. Tente novamente mais tarde.</p>}
+        </section>}
+      {!paidReview && activePayment && order.orderStatus === 'pending_payment' && activePayment.status === 'pending' && (
         <div className="panel" style={{ padding: 16, marginTop: 16, background: '#f7f8fe' }}>
           <h3>Pagamento ({activePayment.method === 'pix' ? 'Pix' : 'Checkout'}) — {money(activePayment.amount)}</h3>
           {activePayment.pixCopyPaste && <>
             <p className="muted" style={{ marginTop: 6 }}>Copie o código Pix abaixo e pague no aplicativo do seu banco{activePayment.expiresAt ? ` até ${activePayment.expiresAt.slice(11, 16)} UTC` : ''}:</p>
             <div style={{ display: 'flex', gap: 8, marginTop: 8, flexWrap: 'wrap' }}>
-              <input readOnly value={activePayment.pixCopyPaste} style={{ flex: 1, minWidth: 220, padding: 8, border: '1px solid #d5d8e5', borderRadius: 6 }}/>
-              <button type="button" className="button button-secondary" onClick={() => {
-                navigator.clipboard?.writeText(activePayment.pixCopyPaste);
-                setCopied(true); setTimeout(() => setCopied(false), 2000);
+              <input aria-label="Código Pix" readOnly value={activePayment.pixCopyPaste} style={{ flex: 1, minWidth: 220, padding: 8, border: '1px solid #d5d8e5', borderRadius: 6 }}/>
+              <button type="button" className="button button-secondary" onClick={async () => {
+                try {
+                  await navigator.clipboard.writeText(activePayment.pixCopyPaste);
+                  setCopied(true); setTimeout(() => setCopied(false), 2000);
+                } catch { setError('Selecione o código Pix e copie manualmente.'); }
               }}><Copy size={15}/>{copied ? 'Copiado' : 'Copiar Pix'}</button>
             </div>
           </>}
@@ -272,7 +286,7 @@ export function OrderDetailView({ orderNumber, auth, onBack }) {
         </ul>}
       </div>
 
-      {['pending_payment', 'awaiting_confirmation'].includes(order.orderStatus) && (
+      {!paidReview && ['pending_payment', 'awaiting_confirmation'].includes(order.orderStatus) && (
         <div style={{ marginTop: 18 }}>
           <button type="button" className="button button-secondary" disabled={busy} onClick={() => post(`/api/store/account/orders/${encodeURIComponent(order.number)}/cancel`, { reason: 'Cancelado pelo cliente' })}>
             Cancelar pedido

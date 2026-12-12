@@ -270,15 +270,16 @@ function ProductPage({ onAddToCart, addingId }) {
           {product.manufacturerCode && <div><dt>Código do fabricante</dt><dd>{product.manufacturerCode}</dd></div>}
           {product.oemCodes.length > 0 && <div><dt>Códigos OEM</dt><dd>{product.oemCodes.join(', ')}</dd></div>}
         </dl>
+        <a className="store-back" href="#aplicacao">{product.fitments.length ? 'Conferir modelos e anos compatíveis' : 'Aplicação não cadastrada. Confirme antes de comprar.'}</a>
         <label className="store-quantity">Quantidade<input type="number" min="1" max="100" value={quantity} onChange={event => setQuantity(Math.max(1, Math.min(100, Math.trunc(Number(event.target.value)) || 1)))}/></label>
         <div className="store-detail-actions">
           <button type="button" className="store-button" disabled={addingId === product.id} onClick={async () => {
-            await onAddToCart(product.id, quantity);
+            if (!await onAddToCart(product.id, quantity)) return;
             setAddedFeedback(true);
             setTimeout(() => setAddedFeedback(false), 3000);
           }}><ShoppingCart size={17}/>{addedFeedback ? 'Adicionado ao carrinho' : 'Adicionar ao carrinho'}</button>
           <button type="button" className="button button-secondary" style={{ minHeight: 47 }} disabled={addingId === product.id} onClick={async () => {
-            await onAddToCart(product.id, quantity);
+            if (!await onAddToCart(product.id, quantity)) return;
             window.location.href = '/checkout';
           }}>Comprar agora <ArrowRight size={16}/></button>
           {whatsapp && <a className="button button-secondary" style={{ minHeight: 47 }} href={whatsapp} target="_blank" rel="noopener noreferrer">
@@ -292,7 +293,7 @@ function ProductPage({ onAddToCart, addingId }) {
       </div>
     </article>
     <section className="store-detail-section"><h2>Descrição</h2><p>{product.description || 'Não há descrição completa cadastrada.'}</p></section>
-    <section className="store-detail-section"><h2>Compatibilidade</h2>
+    <section className="store-detail-section" id="aplicacao"><h2>Compatibilidade</h2>
       {product.fitments.length ? <ul className="store-fitments">{product.fitments.map((item, index) => <li key={index}><strong>{item.make} {item.model} {item.version}</strong><span>{item.yearFrom}–{item.yearTo}</span>{item.notes && <small>{item.notes}</small>}</li>)}</ul> :
         <p>Esta peça ainda não tem compatibilidade cadastrada. Confirme a aplicação com a equipe antes da compra.</p>}
     </section>
@@ -327,6 +328,7 @@ function Storefront() {
   const [auth, setAuth] = useState({ customer: null, csrfToken: '' });
   const [cart, setCart] = useState({ items: [], subtotal: 0, itemCount: 0 });
   const [addingId, setAddingId] = useState('');
+  const [cartError, setCartError] = useState('');
   const [toast, setToast] = useState('');
 
   const refreshCart = () => apiFetch('/api/store/cart').then(r => r.json()).then(c => { if (c && Array.isArray(c.items)) setCart(c); }).catch(() => {});
@@ -338,6 +340,8 @@ function Storefront() {
   }, []);
 
   async function addToCart(productId, quantity = 1) {
+    setCartError('');
+    setToast('');
     setAddingId(productId);
     try {
       const res = await apiFetch('/api/store/cart', {
@@ -350,7 +354,12 @@ function Storefront() {
         setCart(json);
         setToast('Peça adicionada ao carrinho');
         setTimeout(() => setToast(''), 3000);
+        return true;
       }
+      throw new Error(json.error || 'Não foi possível adicionar esta peça.');
+    } catch (error) {
+      setCartError(error.message || 'Falha ao atualizar o carrinho.');
+      return false;
     } finally {
       setAddingId('');
     }
@@ -386,6 +395,7 @@ function Storefront() {
                 detail ? <ProductPage onAddToCart={addToCart} addingId={addingId}/> :
                   <Catalog onAddToCart={addToCart} addingId={addingId}/>}
     </main>
+    {cartError && <div className="toast" role="alert"><CircleAlert size={17}/><span>{cartError}</span><button className="button button-secondary" onClick={() => setCartError('')}>Fechar</button></div>}
     {toast && <div className="toast" role="status"><Check size={17}/><span>{toast}</span><a href="/carrinho" style={{ textDecoration: 'underline', marginLeft: 8 }}>Ver carrinho</a></div>}
     <footer className="store-footer" id="store-footer">
       <div><Brand/><p>Peças e acessórios para motocicletas com compatibilidade verificada e operação comercial integrada.</p></div>

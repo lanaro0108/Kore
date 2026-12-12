@@ -584,3 +584,15 @@ tbody tr:hover { background: #fbfbff; }
 
 .product-gallery-edit { display: flex; align-items: center; gap: 10px; margin-block: 8px; }
 .product-gallery-edit img { width: 48px; height: 48px; object-fit: contain; border-radius: 5px; background: #f1f2f7; }
+
+.finance-tabs, .finance-pages { display:flex; align-items:center; gap:8px; flex-wrap:wrap; }
+.finance-tabs button { padding:9px 14px; min-height:40px; border:1px solid var(--line); border-radius:8px; background:white; color:#363e56; }
+.finance-tabs button[aria-pressed=true] { background:#37399a; color:white; }
+.finance-pages { padding:14px; justify-content:space-between; font-size:.85rem; }
+.finance-filters label { display:flex; gap:6px; align-items:center; color:#4f5771; font-size:.85rem; }
+.finance-filters input[type=date] { border:1px solid #d5d8e5; padding:8px; border-radius:7px; min-height:40px; color:#202740; }
+@media(max-width:480px) {
+  .admin-masthead .mode-pill span { display:none; }
+  .finance-pages { justify-content:center; }
+  .finance-pages span { order:-1; flex-basis:100%; text-align:center; }
+}

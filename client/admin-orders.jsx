@@ -29,8 +29,8 @@ export const paymentStatusMeta = {
 };
 
 const VALID_NEXT_ORDER_STATUS = {
-  pending_payment: ['confirmed', 'cancelled'],
-  awaiting_confirmation: ['pending_payment', 'confirmed', 'cancelled'],
+  pending_payment: ['cancelled'],
+  awaiting_confirmation: ['cancelled'],
   confirmed: ['preparing', 'shipped', 'cancelled'],
   preparing: ['shipped', 'cancelled'],
   shipped: ['delivered'],

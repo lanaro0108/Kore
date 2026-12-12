@@ -13,6 +13,7 @@
 | `0006_customers_carts_stock.sql` | Consumidores, endereços, carrinho, sessões, tokens e reservas. |
 | `0007_orders_payments_logistics_fiscal.sql` | Pedidos, itens, pagamentos, webhooks, conciliações, entregas, NF-e e notificações. |
 | `0008_secure_operations.sql` | Locks/idempotência/reconciliação, retenção de notificações, limpeza de dados sensíveis antigos e revogação de links antigos potencialmente expostos. |
+| `0009_commercial_reports.sql` | Índices de pagamentos por data, reembolsos e conciliações por pagamento. |
 
 Não edite migrações que já possam ter sido aplicadas. Faça migrações aditivas numeradas e teste em banco isolado antes do D1 remoto. A inicialização local aplica as migrações automaticamente; o D1 remoto exige backup e aplicação explícita.
 

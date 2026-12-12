@@ -632,6 +632,57 @@ try {
     assert.equal(invoiceList[0].status, 'authorized');
     assert.equal(Object.hasOwn(invoiceList[0], 'draft'), false);
   } finally { globalThis.fetch = originalFetch; }
+  // Exercise the order-specific fiscal path independently of the legacy sales path.
+  const fiscalOrder = '/api/invoices?mode=live&order=order-webhook-test&env=homologacao';
+  const customer = await storeRequest('/api/store/auth/register',{method:'POST',status:201,env:{KORE_ENV:'test'},body:{
+    name:'Cliente Fiscal',email:'fiscal@example.test',password:'Teste-Fiscal-2026!',privacyAccepted:true,
+  }});
+  const fiscalCookie = customer.response.headers.get('set-cookie').match(/kore_customer_session=([^;,]+)/)[0];
+  await db.prepare("UPDATE orders SET customer_id=? WHERE owner=? AND id='order-webhook-test'")
+    .bind(customer.payload.customer.id,storeOwner).run();
+  await db.prepare(`INSERT INTO order_items(owner,id,order_id,product_id,sku,product_name,quantity,unit_price,total,created_at)
+    VALUES (?,'item-nfe','order-webhook-test','own-product','OWN-001','Teste',1,1234,1234,?)`).bind(storeOwner,eventNow).run();
+  const savedOrder = await request(fiscalOrder,{config,body:{action:'save',draft:{...draft,total:'12,34'}}});
+  let ref;
+  let cancelled = false;
+  globalThis.fetch = async (target,options={}) => {
+    const url = new URL(target);
+    if (url.pathname.endsWith('.pdf')) return new Response('%PDF-test');
+    if (url.pathname.endsWith('.xml')) return new Response('<teste/>');
+    if (options.method==='DELETE') return Response.json({status:cancelled?'cancelado':'processando'});
+    if (options.method==='POST') {
+      ref=url.searchParams.get('ref');
+      return Response.json({status:'processando_autorizacao',ref},{status:202});
+    }
+    return Response.json({status:'autorizado',ref,numero:'43',chave_nfe:'QA',
+      caminho_xml_nota_fiscal:'/arquivos/nota.xml',caminho_danfe:'/arquivos/nota.pdf'});
+  };
+  try {
+    const sendOrder = await request(fiscalOrder,{config,body:{action:'send',revision:savedOrder.invoice.revision}});
+    assert.equal(sendOrder.invoice.status,'processing');
+    assert.equal((await request(fiscalOrder,{config,body:{action:'refresh'}})).invoice.status,'authorized');
+    for (const file of ['xml','danfe']) {
+      const path = '/api/store/account/invoices/K-TEST-WEBHOOK?file='+file;
+      const env = {...publicEnv(),...config};
+      await publicRequest(path,{env,status:401});
+      const headers = {cookie:fiscalCookie};
+      await publicRequest(path,{env:{...env,FOCUS_NFE_ENV:'producao'},headers,status:404});
+      assert.equal((await publicRequest(path,{env,headers})).payload,file==='xml'?'<teste/>':'%PDF-test');
+    }
+    const cancel={action:'cancel',justificativa:'Cancelamento simulado de homologação'};
+    await request(fiscalOrder,{config,body:cancel,status:422});
+    cancelled=true;
+    assert.equal((await request(fiscalOrder,{config,body:cancel})).invoice.status,'cancelled');
+  } finally { globalThis.fetch=originalFetch; }
+  const review={action:'refund.review',refundId:'refund-check',outcome:'completed',reference:'QA-12345',confirmed:true};
+  await db.prepare(`INSERT INTO refunds(owner,id,order_id,payment_id,amount,status,created_at,updated_at)
+    VALUES (?,'refund-check','order-webhook-test','pay-webhook-test',125,'pending',?,?)`).bind(storeOwner,eventNow,eventNow).run();
+  await request('/api/finance?mode=live',{body:review,status:409});
+  await db.prepare("UPDATE refunds SET created_at='2025-01-01' WHERE id='refund-check'").run();
+  await request('/api/finance?mode=live',{body:review});
+  await request('/api/finance?mode=live',{body:review,status:409});
+  assert.equal((await db.prepare("SELECT status FROM payments WHERE id='pay-webhook-test'").first()).status,'partially_refunded');
+  console.log('OK NF-e simulada de pedido, XML, DANFE, cancelamento e revisão de estorno');
   const hostConfig = { ...publicEnv(), KORE_STORE_HOST: 'loja.kore.test', KORE_ADMIN_HOST: 'admin.kore.test' };
   const publicPage = await cloudflare.fetch(new Request('https://loja.kore.test/'), hostConfig);
   assert.equal(publicPage.status, 200);

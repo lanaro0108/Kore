@@ -1,3 +1,4 @@
+import { revealSensitive } from './data-protection.mjs';
 import { maskEmail } from './security.mjs';
 
 const PRIVATE_PREVIEW = 'Conteúdo omitido por segurança e privacidade.';
@@ -131,6 +132,7 @@ export async function sendNotification(db, env, {
           method: 'POST',
           headers: {
             Authorization: 'Bearer ' + env.RESEND_API_KEY,
+            'Idempotency-Key': row.id,
             'Content-Type': 'application/json',
           },
           body: JSON.stringify({
@@ -179,4 +181,46 @@ export async function sendNotification(db, env, {
   ).bind(status, attempts, errorMessage, sentAt, nextAttemptAt, row.id, claimToken).run();
 
   return { ok: status !== 'failed', id: row.id, status, attempts, retryAfter: nextAttemptAt };
+}
+
+// Only reconstruct current commercial events. Never replay password or verification links.
+export async function retryOrderMail(db, env, owner) {
+  if (!notificationConfigured(env).configured || env.KORE_ENV === 'test') return 0;
+  const now = new Date().toISOString();
+  const { results } = await db.prepare(`
+    SELECT n.idempotency_key,n.template,o.id,o.number,o.customer_email,o.customer_name,o.total
+    FROM notifications n JOIN orders o ON o.owner=n.owner AND o.id=n.reference_id
+    WHERE n.owner=? AND n.channel='email' AND n.reference_type='order' AND o.customer_email<>''
+      AND n.status IN ('failed','pending') AND n.attempts<3
+      AND (n.processing_until IS NULL OR n.processing_until<=?)
+      AND (n.next_attempt_at IS NULL OR n.next_attempt_at<=?)
+      AND CASE n.template
+        WHEN 'order_received' THEN o.order_status='pending_payment'
+        WHEN 'awaiting_confirmation' THEN o.order_status='awaiting_confirmation'
+        WHEN 'payment_confirmed' THEN o.order_status='confirmed' AND o.payment_status='paid'
+        WHEN 'payment_expired' THEN o.payment_status='expired'
+        WHEN 'order_preparing' THEN o.order_status='preparing'
+        WHEN 'order_shipped' THEN o.order_status='shipped'
+        WHEN 'order_delivered' THEN o.order_status='delivered'
+        WHEN 'order_cancelled' THEN o.order_status='cancelled'
+        WHEN 'invoice_available' THEN o.fiscal_status='authorized'
+        ELSE 0 END
+    ORDER BY n.created_at LIMIT 10`).bind(owner,now,now).all();
+  let sent = 0;
+  for (const row of results) {
+    try {
+      const name = await revealSensitive(env, 'order:' + owner + ':' + row.id + ':customer_name', row.customer_name);
+      const data = { name, orderNumber: row.number,
+        totalFormatted: (row.total/100).toLocaleString('pt-BR',{style:'currency',currency:'BRL'}) };
+      if (row.template === 'order_shipped') {
+        const shipment = await db.prepare('SELECT carrier,tracking_code AS trackingCode FROM shipments WHERE owner=? AND order_id=? AND id=?')
+          .bind(owner,row.id,row.idempotency_key.split(':')[1] || '').first();
+        Object.assign(data, shipment);
+      }
+      const result = await sendNotification(db,env,{ owner, template: row.template, recipient: row.customer_email,
+        data, referenceType:'order', referenceId:row.id, idempotencyKey:row.idempotency_key });
+      if (result.status === 'sent' && !result.deduplicated) sent++;
+    } catch (error) { console.error('KORE retry email', error.name); }
+  }
+  return sent;
 }

@@ -41,37 +41,32 @@ export async function reserveOwnStockForOrder(db, owner, orderId, ownItems, expi
   const now = new Date().toISOString();
   await expireStaleReservations(db, owner, now);
 
+  // D1 batch rolls back all items if the quantity constraint rejects a reservation.
+  const statements = [];
   const reservedRecords = [];
   for (const item of ownItems) {
+    const { productId, quantity } = item;
     const reservationId = 'rsv-' + crypto.randomUUID();
-    const updateRes = await db.prepare(
-      `UPDATE products
-       SET reserved_stock = reserved_stock + ?
-       WHERE owner = ? AND id = ? AND status = 'active' AND (own_stock - reserved_stock) >= ?`,
-    ).bind(item.quantity, owner, item.productId, item.quantity).run();
-
-    if (!updateRes.meta.changes) {
-      // Compensating release of any items already reserved in this order attempt
-      await releaseOrderReservations(db, owner, orderId, 'Rollback por estoque insuficiente em outro item do pedido', 'system', 'released');
-      throw new InputError(`Estoque próprio insuficiente para "${item.productName}" (SKU ${item.sku}).`, 409);
-    }
-
-    const prod = await db.prepare('SELECT own_stock AS ownStock, reserved_stock AS reservedStock FROM products WHERE owner = ? AND id = ?')
-      .bind(owner, item.productId).first();
-    const newReserved = prod?.reservedStock ?? item.quantity;
-    const prevReserved = Math.max(0, newReserved - item.quantity);
-
-    await db.batch([
-      db.prepare(
-        `INSERT INTO stock_reservations (owner, id, order_id, product_id, quantity, status, expires_at, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, 'active', ?, ?, ?)`,
-      ).bind(owner, reservationId, orderId, item.productId, item.quantity, expiresAt, now, now),
-      db.prepare(
-        `INSERT INTO stock_movements (id, owner, product_id, movement_type, quantity, previous_stock, new_stock, reason, reference_type, reference_id, actor_id, created_at)
-         VALUES (?, ?, ?, 'reserve', ?, ?, ?, 'Reserva de checkout', 'order', ?, 'checkout', ?)`,
-      ).bind('mov-' + crypto.randomUUID(), owner, item.productId, item.quantity, prevReserved, newReserved, orderId, now),
-    ]);
-    reservedRecords.push({ reservationId, productId: item.productId, quantity: item.quantity });
+    statements.push(
+      db.prepare(`INSERT INTO stock_reservations (owner,id,order_id,product_id,quantity,status,expires_at,created_at,updated_at)
+        VALUES (?,?,?,?,CASE WHEN EXISTS (SELECT 1 FROM products WHERE owner=? AND id=? AND status='active'
+          AND own_stock-reserved_stock >= ?) THEN ? ELSE 0 END,'active',?,?,?)`)
+        .bind(owner,reservationId,orderId,productId,owner,productId,quantity,quantity,expiresAt,now,now),
+      db.prepare(`INSERT INTO stock_movements (id,owner,product_id,movement_type,quantity,previous_stock,new_stock,reason,reference_type,reference_id,actor_id,created_at)
+        SELECT ?,owner,id,'reserve',?,reserved_stock,reserved_stock+?,'Reserva de checkout','order',?,'checkout',?
+        FROM products WHERE owner=? AND id=?`)
+        .bind('mov-' + crypto.randomUUID(),quantity,quantity,orderId,now,owner,productId),
+      db.prepare('UPDATE products SET reserved_stock=reserved_stock+? WHERE owner=? AND id=?')
+        .bind(quantity,owner,productId),
+    );
+    reservedRecords.push({ reservationId, productId, quantity });
+  }
+  try {
+    await db.batch(statements);
+  } catch (error) {
+    if (/CHECK constraint failed: quantity\s*>\s*0/i.test(error.message))
+      throw new InputError('Estoque insuficiente. Revise os itens do pedido.', 409);
+    throw error;
   }
   return reservedRecords;
 }

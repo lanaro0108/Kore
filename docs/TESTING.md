@@ -30,9 +30,7 @@ Os testes não demonstram duas compras reais concorrentes da última unidade, co
 
 ## Verificação HTTP local
 
-O teste do Worker simula requisições, mas não controla um navegador. Não havia Playwright nem ferramenta de browser conectada nesta execução; portanto não foram registrados resultados de Chromium, resoluções, teclado ou leitores de tela. Não declare os breakpoints listados no briefing como validados.
-
-Para smoke test manual local, rode `npm run dev -- --state-dir .local/smoke`, abra a loja e o painel, confira a navegação e encerre o servidor. Use dados fictícios e não envie notificações externas. Um fluxo browser automatizado deve ser adicionado quando houver navegador disponível e ambiente isolado.
+Execute `npm run test:commerce` para a suíte de regressão comercial em SQLite e `npm run test:e2e` para a jornada Chromium com Playwright para Python. O comando `npm run test:all` inclui build e as três suítes. Veja [instruções e limites](VALIDACAO_LOCAL.md).
 
 ## Integrações
 

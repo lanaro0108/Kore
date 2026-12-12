@@ -222,6 +222,17 @@ export async function handleAdminOrdersApi(request, db, env, ctx) {
         } else {
           requirePermission(ctx, 'orders.write');
         }
+        if (order.requires_supplier_confirmation && nextStatus !== 'cancelled') {
+          throw new InputError('Confirme os fornecedores dos itens primeiro.', 409);
+        }
+        if (['confirmed','preparing','shipped','delivered'].includes(nextStatus) &&
+            await db.prepare("SELECT 1 FROM reconciliations WHERE owner=? AND order_id=? AND status='divergent' LIMIT 1").bind(ctx.owner,orderId).first()) {
+          throw new InputError('Resolva a divergência financeira antes de liberar o pedido.', 409);
+        }
+        if (['confirmed','preparing','shipped','delivered'].includes(nextStatus) &&
+            !['paid','partially_refunded'].includes(order.payment_status)) {
+          throw new InputError('Aguarde a confirmação do pagamento.', 409);
+        }
         if (!ORDER_TRANSITIONS[order.order_status]?.has(nextStatus)) {
           throw new InputError(`Transição de status inválida de "${order.order_status}" para "${nextStatus}".`, 409);
         }
