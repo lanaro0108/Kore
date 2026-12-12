@@ -1,5 +1,7 @@
 # KORE · SupplyFlow
 
+Consulte primeiro a [validação local de 12/12/2026](docs/VALIDACAO_LOCAL.md) para os resultados atuais, instruções e pendências de homologação.
+
 KORE é uma aplicação comercial para uma empresa de motopeças. Reúne loja pública, painel administrativo, fornecedores, catálogo, compatibilidade por motocicleta, importação de preços, estoque, contas de consumidores, carrinho, checkout, pedidos, pagamentos, conciliação, emissão fiscal, logística e notificações.
 
 O código contém esses fluxos, mas as integrações externas ainda precisam de credenciais e homologação. O estado desta entrega e os bloqueios estão em [docs/PROJECT_AUDIT.md](docs/PROJECT_AUDIT.md) e [docs/PRODUCTION_CHECKLIST.md](docs/PRODUCTION_CHECKLIST.md). A aplicação não foi publicada nem recebeu cobranças ou emitiu documentos fiscais reais.

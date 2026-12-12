@@ -10,7 +10,10 @@
     "dev": "node scripts/dev.mjs",
     "build": "node scripts/build.mjs",
     "check": "node scripts/check.mjs",
-    "diagnose": "node scripts/diagnose.mjs"
+    "diagnose": "node scripts/diagnose.mjs",
+    "test:e2e": "python scripts/browser.py",
+    "test:commerce": "node scripts/commercial-check.mjs",
+    "test:all": "npm run build && npm run check && npm run test:commerce && npm run test:e2e"
   },
   "dependencies": {
     "@fontsource-variable/inter": "^5.2.5",

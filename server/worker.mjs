@@ -1,3 +1,4 @@
+import { retryOrderMail } from './notifications.mjs';
 import { handleApi } from './api.mjs';
 import { handlePaymentWebhook, reconcilePayments } from './payments.mjs';
 import { expireStaleReservations } from './stock.mjs';
@@ -70,9 +71,12 @@ function storePage(request, env, product = null, status = 200) {
     TITLE: escapeHtml(title), DESCRIPTION: escapeHtml(description), CANONICAL: escapeHtml(canonical),
     CONTACT: __KORE_PUBLIC_DEMO__ ? '' : safePhone(env.KORE_WHATSAPP_PHONE),
     OG_TYPE: product ? 'product' : 'website', ROBOTS: indexable ? 'index,follow' : 'noindex,nofollow',
+    PRELOAD: url.pathname === '/' ? '<link rel="preload" as="image" href="/assets/store-hero.webp" fetchpriority="high">' : '',
     OG_IMAGE: image ? '<meta property="og:image" content="' + escapeHtml(image) + '">' : '',
     PRODUCT_CONTENT: product ? '<main><h1>' + escapeHtml(product.name) + '</h1><p>' +
-      escapeHtml(product.description || product.descriptionShort) + '</p></main>' : '',
+      escapeHtml(product.description || product.descriptionShort) + '</p><p>SKU ' + escapeHtml(product.sku) +
+      ' · ' + (product.salePrice/100).toLocaleString('pt-BR', { style: 'currency', currency: 'BRL' }) + '</p></main>' :
+      url.pathname === '/' ? '<main><h1>Peças para a sua moto</h1><p>Consulte peças por nome, SKU ou código OEM e confira a aplicação cadastrada.</p></main>' : '',
     PRODUCT_JSONLD: productData ? '<script type="application/ld+json">' + productData + '</script>' : '',
   };
   const body = storeHtml.replace(/%%([A-Z_]+)%%/g, (_, field) => fields[field]);
@@ -166,5 +170,7 @@ export default {
     } catch (error) {
       console.error('KORE scheduled maintenance', error.name);
     }
+    try { await retryOrderMail(env.DB, env, env.KORE_STORE_OWNER); }
+    catch (error) { console.error('KORE scheduled email', error.name); }
   },
 };

@@ -33,6 +33,6 @@ O Worker comercial agenda `*/15 * * * *` por padrão. Ele expira reservas vencid
 
 ## Limites conhecidos
 
-- E-mail é enviado de forma síncrona. A linha de notificação é criada e reivindicada antes da chamada para impedir processamento concorrente, com até três tentativas quando o evento é invocado de novo após o backoff. Não há entrega garantida exatamente uma vez nem fila autônoma que preserve conteúdo/token.
+- A primeira tentativa de e-mail é síncrona. O Worker agendado reconstrói eventos comerciais vigentes, com até dez registros por rodada e três tentativas por evento. Links de autenticação não são reprocessados. Ver [limites operacionais](VALIDACAO_LOCAL.md).
 - Conectividade e comportamento de contas reais do Mercado Pago, Asaas, Focus NFe, Melhor Envio, Resend e MailChannels ainda dependem de homologação externa.
 - Migrações D1 remotas, regras Access, MFA, backups e recuperação de chaves não foram executados nesta entrega.

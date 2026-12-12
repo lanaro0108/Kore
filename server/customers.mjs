@@ -1,3 +1,4 @@
+import { basketReview } from '../shared/checkout.mjs';
 import { today } from './dates.mjs';
 import { id, InputError, str } from './input.mjs';
 import {
@@ -649,8 +650,12 @@ export async function handleStoreCustomerApi(request, env, owner, { demo = false
       hasSupplierItems: cartDetails.hasSupplierItems,
       isDemo: demo,
     });
-    const selectedOption = quote.options.find(opt => opt.id === body.shippingOptionId) || quote.options[0];
-    if (!selectedOption) throw new InputError('Selecione uma opção de entrega.');
+    const selectedOption = quote.options.find(opt => opt.id === body.shippingOptionId);
+    if (!selectedOption || body.reviewedFreight !== selectedOption.freightCents ||
+        body.reviewedTotal !== cartDetails.subtotal + selectedOption.freightCents ||
+        JSON.stringify(body.reviewedItems) !== JSON.stringify(basketReview(cartDetails.items))) {
+      throw new InputError('O carrinho ou a entrega mudou. Revise os itens e selecione o frete novamente.', 409);
+    }
 
     if (selectedOption.id === 'manual-quote') {
       throw new InputError('O frete ainda não tem valor confirmado. Configure uma cotação ou selecione a retirada antes de pagar.', 409);
@@ -677,7 +682,7 @@ export async function handleStoreCustomerApi(request, env, owner, { demo = false
     const ownItems = cartDetails.items.filter(item => item.fulfillmentSource === 'own_stock');
     const reservationExpiry = new Date(Date.now() + 30 * 60 * 1000).toISOString();
 
-    await reserveOwnStockForOrder(db, owner, orderId, ownItems, reservationExpiry);
+
 
     const initialOrderStatus = cartDetails.requiresSupplierConfirmation ? 'awaiting_confirmation' : 'pending_payment';
     const notes = str(body.notes, 'observações do pedido', 500);
@@ -688,6 +693,7 @@ export async function handleStoreCustomerApi(request, env, owner, { demo = false
     const protectedOrderPhone = await protectSensitive(env, 'order:' + owner + ':' + orderId + ':customer_phone', phone);
     const protectedOrderAddress = await protectSensitiveJson(env, 'order:' + owner + ':' + orderId + ':shipping_address_json', address);
 
+    await reserveOwnStockForOrder(db, owner, orderId, ownItems, reservationExpiry);
     try {
       const statements = [
         db.prepare(
@@ -983,6 +989,7 @@ export async function handleStoreCustomerApi(request, env, owner, { demo = false
         } : null,
         returns: returns.results,
         paymentConfigured: paymentConfig(env, demo).configured,
+        paymentMethods: paymentConfig(env, demo).supportedMethods,
       }, { headers: privateHeaders });
     }
 
@@ -1008,6 +1015,8 @@ export async function handleStoreCustomerApi(request, env, owner, { demo = false
       const body = await readJsonBody(request, 4096);
       const reason = str(body.reason, 'motivo do cancelamento', 240) || 'Cancelado pelo cliente';
       const now = new Date().toISOString();
+      if (['paid','partially_refunded','refunded'].includes(order.payment_status))
+        throw new InputError('Pagamento recebido. Entre em contato com a equipe para revisar o pedido.', 409);
       if (['pending_payment', 'awaiting_confirmation'].includes(order.order_status)) {
         await db.batch([
           db.prepare(`UPDATE orders SET order_status = 'cancelled', payment_status = 'cancelled', shipping_status = 'cancelled', updated_at = ? WHERE owner = ? AND id = ?`)

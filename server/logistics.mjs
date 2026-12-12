@@ -176,13 +176,16 @@ export async function handleAdminShipment(request, db, env, ctx) {
   if (body.action === 'shipment.create') {
     const orderId = id(body.orderId);
     const order = await db.prepare(
-      `SELECT id, number, customer_name AS customerName, customer_email AS customerEmail, order_status AS orderStatus, shipping_status AS shippingStatus
+      `SELECT id, number, customer_name AS customerName, customer_email AS customerEmail, payment_status AS paymentStatus, order_status AS orderStatus, shipping_status AS shippingStatus
        FROM orders WHERE owner = ? AND id = ?`,
     ).bind(ctx.owner, orderId).first();
     if (!order) throw new InputError('Pedido não encontrado.', 404);
     if (order.orderStatus === 'cancelled' || order.orderStatus === 'refunded') {
       throw new InputError('Não é possível criar remessa para pedido cancelado ou estornado.', 409);
     }
+
+    if (!['paid','partially_refunded'].includes(order.paymentStatus) || !['confirmed','preparing','shipped'].includes(order.orderStatus))
+      throw new InputError('A expedição exige pagamento e pedido confirmados.', 409);
 
     const method = String(body.method || 'manual');
     if (!SHIPMENT_METHODS.has(method)) throw new InputError('Modalidade de envio inválida.');
@@ -205,10 +208,18 @@ export async function handleAdminShipment(request, db, env, ctx) {
         `INSERT INTO shipment_events (id, owner, shipment_id, status, description, location, occurred_at, created_at)
          VALUES (?, ?, ?, ?, ?, '', ?, ?)`,
       ).bind('sev-' + crypto.randomUUID(), ctx.owner, shipmentId, status, trackingCode ? 'Objeto postado · Rastreio ' + trackingCode : 'Remessa criada', now, now),
-      db.prepare(`UPDATE orders SET shipping_status = ?, updated_at = ? WHERE owner = ? AND id = ?`)
-        .bind(newShippingStatus, now, ctx.owner, orderId),
+      db.prepare(`UPDATE orders SET shipping_status = ?, order_status = CASE WHEN ? = 'posted' THEN 'shipped' ELSE order_status END, updated_at = ? WHERE owner = ? AND id = ?`)
+        .bind(newShippingStatus, status, now, ctx.owner, orderId),
     ]);
     await recordAudit(db, ctx, 'shipment.create', 'shipment', shipmentId, { orderId, method, carrier, trackingCode });
+    if (trackingCode && order.customerEmail) {
+      await sendNotification(db, env, {
+        owner: ctx.owner, template: 'order_shipped', recipient: order.customerEmail,
+        data: { name: await revealSensitive(env, 'order:' + ctx.owner + ':' + orderId + ':customer_name', order.customerName),
+          orderNumber: order.number, carrier, trackingCode },
+        referenceType: 'order', referenceId: orderId, idempotencyKey: `shipped:${shipmentId}:posted`, isDemo: ctx.isDemo,
+      });
+    }
     return Response.json({ ok: true, id: shipmentId }, { headers: noStore });
   }
 
@@ -216,13 +227,16 @@ export async function handleAdminShipment(request, db, env, ctx) {
     const shipmentId = id(body.shipmentId);
     const shipment = await db.prepare(
       `SELECT s.*, o.number AS orderNumber, o.customer_name AS customerName, o.customer_email AS customerEmail,
-              o.order_status AS orderStatus, o.shipping_status AS orderShippingStatus
+              o.payment_status AS paymentStatus, o.order_status AS orderStatus, o.shipping_status AS orderShippingStatus
        FROM shipments s JOIN orders o ON o.owner = s.owner AND o.id = s.order_id
        WHERE s.owner = ? AND s.id = ?`,
     ).bind(ctx.owner, shipmentId).first();
     if (!shipment) throw new InputError('Remessa não encontrada.', 404);
 
     const nextStatus = String(body.status || shipment.status);
+    if (['posted','in_transit','delivered'].includes(nextStatus) &&
+        (!['paid','partially_refunded'].includes(shipment.paymentStatus) || ['cancelled','refunded','pending_payment','awaiting_confirmation'].includes(shipment.orderStatus)))
+      throw new InputError('Pedido sem liberação para expedição.', 409);
     if (!SHIPMENT_STATUSES.has(nextStatus)) throw new InputError('Status de envio inválido.');
     if (nextStatus !== shipment.status && !SHIPPING_TRANSITIONS[shipment.status]?.has(nextStatus)) {
       throw new InputError(`Transição logística inválida de "${shipment.status}" para "${nextStatus}".`, 409);

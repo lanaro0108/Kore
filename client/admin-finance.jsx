@@ -1,10 +1,10 @@
 import { apiFetch } from './api-client.mjs';
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useState } from 'react';
 import { Check, Download, RefreshCw, ShieldAlert } from 'lucide-react';
 import { DataTable, Dialog, Empty, FilterInput, InlineError, Loading, PageHeading, SelectControl, Tag } from './components.jsx';
-import { dayLabel, formatInt, money, moneyInput, centsFromInput, normalize } from './model.mjs';
+import { dayLabel, formatInt, money, moneyInput, centsFromInput } from './model.mjs';
 import { paymentStatusMeta } from './admin-orders.jsx';
-import { Paginated } from './views.jsx';
+
 
 const methodLabels = {
   pix: 'Pix',
@@ -23,45 +23,34 @@ export function Finance({ mode, canWrite, onRefreshParent }) {
   const [statusFilter, setStatusFilter] = useState('');
   const [busy, setBusy] = useState(false);
   const [refundTarget, setRefundTarget] = useState(null);
+  const [loading, setLoading] = useState(true);
+  const [from, setFrom] = useState('');
+  const [to, setTo] = useState('');
+  const [page, setPage] = useState(1);
+  const [provider, setProvider] = useState('');
+  const reset = setter => value => { setPage(1); setter(value); };
   const [rev, setRev] = useState(0);
 
   useEffect(() => {
     const ctrl = new AbortController();
-    apiFetch('/api/finance?mode=' + encodeURIComponent(mode), { signal: ctrl.signal })
+    const params = new URLSearchParams({mode, from, to, page, provider, method: methodFilter, status: statusFilter, q: search});
+    setError('');
+    setLoading(true);
+    const timer = setTimeout(() => apiFetch('/api/finance?' + params, { signal: ctrl.signal })
       .then(async res => {
         const json = await res.json();
         if (!res.ok) throw new Error(json.error || 'Falha ao carregar financeiro.');
-        setFinance(json);
+        if (!ctrl.signal.aborted) setFinance(json);
       })
-      .catch(err => { if (!ctrl.signal.aborted) setError(err.message); });
-    return () => ctrl.abort();
-  }, [mode, rev]);
+      .catch(err => {
+        if (!ctrl.signal.aborted) { setFinance(null); setError(err.message); }
+      })
+      .finally(() => { if (!ctrl.signal.aborted) setLoading(false); }), 200);
+    return () => { clearTimeout(timer); ctrl.abort(); };
+  }, [mode, rev, page, from, to, provider, methodFilter, statusFilter, search]);
 
-  const payments = useMemo(() => (finance?.payments || []).filter(p =>
-    (!methodFilter || p.method === methodFilter) &&
-    (!statusFilter || p.status === statusFilter) &&
-    normalize([p.orderNumber, p.customerName, p.provider_payment_id, p.provider].join(' ')).includes(normalize(search)),
-  ), [finance, search, methodFilter, statusFilter]);
-
-  const stats = useMemo(() => {
-    const all = finance?.payments || [];
-    const pixAll = all.filter(p => p.method === 'pix');
-    const paid = all.filter(p => ['paid', 'partially_refunded'].includes(p.status));
-    const pending = all.filter(p => ['pending', 'processing'].includes(p.status));
-    const refunded = (finance?.refunds || []).filter(r => r.status === 'completed');
-    const divergent = (finance?.reconciliations || []).filter(r => r.status === 'divergent');
-    return {
-      pixTotal: pixAll.length,
-      pixPaid: pixAll.filter(p => p.status === 'paid').length,
-      pixPending: pixAll.filter(p => p.status === 'pending').length,
-      pixExpired: pixAll.filter(p => p.status === 'expired').length,
-      receivedTotal: paid.reduce((acc, p) => acc + p.net_amount, 0),
-      receivableTotal: pending.reduce((acc, p) => acc + p.amount, 0),
-      feesTotal: paid.reduce((acc, p) => acc + (p.fee_amount || 0), 0),
-      refundedTotal: refunded.reduce((acc, r) => acc + r.amount, 0),
-      divergentCount: divergent.length,
-    };
-  }, [finance]);
+  const payments = finance?.payments || [];
+  const stats = finance?.stats || {};
 
   async function action(body) {
     setBusy(true); setError('');
@@ -73,7 +62,10 @@ export function Finance({ mode, canWrite, onRefreshParent }) {
       if (!res.ok) throw new Error(json.error || 'Erro na operação financeira.');
       setRev(v => v + 1);
       onRefreshParent?.();
-    } catch (err) { setError(err.message); }
+    } catch (err) {
+      if (body.action === 'payment.refund') throw err;
+      setError(err.message);
+    }
     finally { setBusy(false); }
   }
 
@@ -95,7 +87,7 @@ export function Finance({ mode, canWrite, onRefreshParent }) {
     setTimeout(() => URL.revokeObjectURL(href), 1000);
   }
 
-  if (!finance && !error) return <Loading text="Carregando módulo financeiro…"/>;
+
 
   return <>
     <PageHeading
@@ -105,46 +97,61 @@ export function Finance({ mode, canWrite, onRefreshParent }) {
         {canWrite && <button className="button button-secondary" disabled={busy} onClick={() => action({ action: 'payment.reconcile' })}>
           <RefreshCw size={16}/>Conciliar pendentes
         </button>}
-        <button className="button button-primary" disabled={!payments.length} onClick={exportCsv}>
-          <Download size={16}/>Exportar CSV
+        <button className="button button-primary" disabled={loading || !payments.length} onClick={exportCsv}>
+          <Download size={16}/>CSV desta página
         </button>
       </>}
     />
     <InlineError message={error}/>
 
-    <div className="stat-strip dashboard-strip">
+    <p className="muted">Indicadores por criação do pagamento (UTC−3). As abas de histórico exibem os últimos eventos gerais.</p>
+    {loading ? <Loading text="Atualizando financeiro…"/> : finance && <div className="stat-strip dashboard-strip">
+      <div><span>Bruto capturado</span><strong>{money(stats.grossTotal || 0)}</strong></div>
+      <div><span>Capturas / falhas</span><strong>{stats.paidCount} / {stats.failedCount}</strong></div>
+      <div><span>Pix emitidos</span><strong>{stats.pixTotal}</strong></div>
       <div><span>Valores recebidos (líquido)</span><strong className="metric-fall">{money(stats.receivedTotal)}</strong></div>
       <div><span>Valores a receber (pendentes)</span><strong>{money(stats.receivableTotal)}</strong></div>
       <div><span>Taxas de intermediação</span><strong>{money(stats.feesTotal)}</strong></div>
       <div><span>Estornos concluídos</span><strong className="metric-rise">{money(stats.refundedTotal)}</strong></div>
       <div><span>Pix (pagos / pend. / exp.)</span><strong>{stats.pixPaid} / {stats.pixPending} / {stats.pixExpired}</strong></div>
       <div><span>Divergências abertas</span><strong className={stats.divergentCount ? 'metric-rise' : ''}>{formatInt(stats.divergentCount)}</strong></div>
-    </div>
+    </div>}
 
-    <div className="store-selection" style={{ marginBottom: 14 }}>
+    <div className="finance-tabs" style={{ marginBottom: 14 }}>
       {[['payments', 'Pagamentos'], ['reconciliations', 'Conciliação'], ['refunds', 'Estornos'], ['webhooks', 'Webhooks']].map(([k, lbl]) => (
         <button key={k} type="button" aria-pressed={tab === k} onClick={() => setTab(k)}>{lbl}</button>
       ))}
     </div>
 
     {tab === 'payments' && <section className="panel listing">
-      <div className="list-toolbar">
-        <FilterInput value={search} onChange={setSearch} placeholder="Buscar pedido, cliente ou ID do provedor…"/>
-        <SelectControl label="Forma de pagamento" value={methodFilter} onChange={e => setMethodFilter(e.target.value)}>
+      <div className="list-toolbar finance-filters">
+        <FilterInput value={search} onChange={reset(setSearch)} placeholder="Pedido, provedor ou ID…"/>
+        <label>De <input type="date" value={from} onChange={e => reset(setFrom)(e.target.value)}/></label>
+        <label>Até <input type="date" value={to} onChange={e => reset(setTo)(e.target.value)}/></label>
+        <SelectControl label="Provedor" value={provider} onChange={e => reset(setProvider)(e.target.value)}>
+          <option value="">Todos os provedores</option>
+          {['mercadopago','asaas','sandbox','manual'].map(v => <option key={v}>{v}</option>)}
+        </SelectControl>
+        <SelectControl label="Forma de pagamento" value={methodFilter} onChange={e => reset(setMethodFilter)(e.target.value)}>
           <option value="">Todas as formas</option>
           {Object.entries(methodLabels).map(([k, v]) => <option key={k} value={k}>{v}</option>)}
         </SelectControl>
-        <SelectControl label="Status do pagamento" value={statusFilter} onChange={e => setStatusFilter(e.target.value)}>
+        <SelectControl label="Status do pagamento" value={statusFilter} onChange={e => reset(setStatusFilter)(e.target.value)}>
           <option value="">Todos os status</option>
           {Object.entries(paymentStatusMeta).map(([k, v]) => <option key={k} value={k}>{v.label}</option>)}
         </SelectControl>
       </div>
-      {payments.length ? <Paginated rows={payments} unit={['pagamento', 'pagamentos']} render={records => (
+      <div className="finance-pages">
+        <button className="button button-secondary" disabled={page <= 1} onClick={() => setPage(page-1)}>Anterior</button>
+        <span>{stats.total || 0} pagamentos · Página {finance?.page || 1} de {finance?.pages || 1}</span>
+        <button className="button button-secondary" disabled={page >= (finance?.pages || 1)} onClick={() => setPage(page+1)}>Próxima</button>
+      </div>
+      {!loading && finance && (payments.length ? (
         <DataTable label="Pagamentos" headers={[
           'Pedido', 'Cliente', 'Forma', 'Provedor', 'Status',
           { label: 'Valor', className: 'numeric' }, { label: 'Taxa', className: 'numeric' }, { label: 'Líquido', className: 'numeric' }, 'Ações',
         ]}>
-          {records.map(p => {
+          {payments.map(p => {
             const meta = paymentStatusMeta[p.status] || { label: p.status, tone: 'neutral' };
             return (
               <tr key={p.id}>
@@ -163,14 +170,14 @@ export function Finance({ mode, canWrite, onRefreshParent }) {
                     </button>
                   )}
                   {canWrite && ['paid', 'partially_refunded'].includes(p.status) && (
-                    <button className="button button-secondary" disabled={busy} onClick={() => setRefundTarget(p)}>Estornar</button>
+                    <button className="button button-secondary" disabled={busy} onClick={() => setRefundTarget({ ...p, requestId: crypto.randomUUID() })}>Estornar</button>
                   )}
                 </div></td>
               </tr>
             );
           })}
         </DataTable>
-      )}/> : <Empty title="Nenhum pagamento registrado" description="Os pagamentos gerados no checkout aparecerão aqui."/>}
+      ) : <Empty title="Nenhum pagamento registrado" description="Os pagamentos gerados no checkout aparecerão aqui."/>)}
     </section>}
 
     {tab === 'reconciliations' && <section className="panel listing">
@@ -223,7 +230,7 @@ export function Finance({ mode, canWrite, onRefreshParent }) {
     </section>}
 
     {refundTarget && <RefundDialog payment={refundTarget} onClose={() => setRefundTarget(null)} onSubmit={async (amount, reason) => {
-      await action({ action: 'payment.refund', paymentId: refundTarget.id, amount, reason });
+      await action({ action: 'payment.refund', paymentId: refundTarget.id, requestId: refundTarget.requestId, amount, reason });
       setRefundTarget(null);
     }}/>}
   </>;

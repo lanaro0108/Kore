@@ -1,3 +1,4 @@
+import { financeReport } from './finance-report.mjs';
 import { id, InputError, str } from './input.mjs';
 import { hmacSha256Hex, readJsonBody, timingSafeEqual, verifySameOrigin } from './security.mjs';
 import { commitOrderReservations, releaseOrderReservations } from './stock.mjs';
@@ -158,6 +159,9 @@ export async function createPaymentCharge(db, env, {
   if (order.requires_supplier_confirmation || order.order_status === 'awaiting_confirmation') {
     throw new InputError('Este pedido aguarda confirmação de disponibilidade do fornecedor antes da cobrança.', 409);
   }
+  if (['cancelled','refunded'].includes(order.order_status) || ['refunded','partially_refunded'].includes(order.payment_status)) {
+    throw new InputError('Este pedido não admite uma nova cobrança.', 409);
+  }
   if (order.payment_status === 'paid') {
     throw new InputError('Este pedido já está pago.', 409);
   }
@@ -165,6 +169,7 @@ export async function createPaymentCharge(db, env, {
   const existing = idempotencyKey
     ? await db.prepare('SELECT * FROM payments WHERE owner = ? AND idempotency_key = ?').bind(owner, idempotencyKey).first()
     : null;
+  if (existing && existing.order_id !== order.id) throw new InputError('Identificador de pagamento já utilizado.', 409);
   if (existing) return existing;
 
   const cfg = paymentConfig(env, isDemo);
@@ -180,6 +185,13 @@ export async function createPaymentCharge(db, env, {
      ORDER BY created_at DESC LIMIT 1`,
   ).bind(owner, order.id).first();
   if (activePayment) return activePayment;
+
+  const missingReservation = await db.prepare(`SELECT 1 FROM order_items i
+    WHERE i.owner=? AND i.order_id=? AND i.fulfillment_source='own_stock' AND i.quantity >
+      (SELECT coalesce(sum(r.quantity),0) FROM stock_reservations r WHERE r.owner=i.owner AND
+       r.order_id=i.order_id AND r.product_id=i.product_id AND r.status='active' AND r.expires_at>?) LIMIT 1`)
+    .bind(owner,order.id,new Date().toISOString()).first();
+  if (missingReservation) throw new InputError('Reserva de estoque expirada. Confirme a disponibilidade com a loja.', 409);
 
   order = {
     ...order,
@@ -475,6 +487,9 @@ export async function applyPaymentStatusTransition(db, env, payment, targetStatu
     return { changed: false, status: payment.status, outOfOrder: false };
   }
   if (!PAYMENT_TRANSITIONS[payment.status]?.has(targetStatus)) {
+    if (targetStatus === 'paid' && ['expired','cancelled','failed'].includes(payment.status)) {
+      await recordPaymentDivergence(db, payment, payment.amount, 'Aprovação tardia. Revisar pedido e estoque antes da liberação.', now);
+    }
     await db.prepare(
       `INSERT INTO payment_events (id, owner, payment_id, order_id, event_type, provider_event_id, amount, payload_json, created_at)
        VALUES (?, ?, ?, ?, 'ignored_out_of_order', ?, ?, ?, ?)`,
@@ -490,8 +505,16 @@ export async function applyPaymentStatusTransition(db, env, payment, targetStatu
   const effectiveNet = payment.amount - effectiveFee;
   const effectivePaidAt = targetStatus === 'paid' ? (paidAt || now) : payment.paid_at;
 
+  const missingStock = targetStatus === 'paid' && await db.prepare(`
+    SELECT 1 FROM order_items i
+    WHERE i.owner=? AND i.order_id=? AND i.fulfillment_source='own_stock'
+    AND i.quantity > (SELECT coalesce(sum(r.quantity),0) FROM stock_reservations r
+      WHERE r.owner=i.owner AND r.order_id=i.order_id AND r.product_id=i.product_id
+      AND r.status='active' AND r.expires_at>?) LIMIT 1`).bind(order.owner,order.id,now).first();
+  const review = targetStatus === 'paid' && (missingStock || payment.status === 'expired' ||
+    order.order_status !== 'pending_payment' || order.total !== payment.amount);
   let nextOrderStatus = order.order_status;
-  if (targetStatus === 'paid' && order.order_status === 'pending_payment') {
+  if (targetStatus === 'paid' && !review) {
     nextOrderStatus = 'confirmed';
   } else if (['expired', 'cancelled'].includes(targetStatus) && order.order_status === 'pending_payment') {
     nextOrderStatus = 'cancelled';
@@ -529,9 +552,9 @@ export async function applyPaymentStatusTransition(db, env, payment, targetStatu
   }
 
   if (targetStatus === 'paid') {
-    const reconciliationStatus = order.total === payment.amount && order.order_status !== 'cancelled' ? 'matched' : 'divergent';
+    const reconciliationStatus = review ? 'divergent' : 'matched';
     const reconciliationNotes = reconciliationStatus === 'divergent'
-      ? 'Pagamento confirmado após cancelamento local; pedido bloqueado para revisão administrativa.'
+      ? 'Revisar pagamento, estado do pedido e reserva antes da expedição.'
       : '';
     statements.push(db.prepare(
       `INSERT INTO reconciliations (owner, id, payment_id, order_id, expected_amount, provider_amount, provider_fee, status, notes, checked_at)
@@ -552,7 +575,7 @@ export async function applyPaymentStatusTransition(db, env, payment, targetStatu
 
   await db.batch(statements);
 
-  if (targetStatus === 'paid') {
+  if (targetStatus === 'paid' && !review) {
     await commitOrderReservations(db, order.owner, order.id, actor);
     if (order.customer_email) {
       await sendNotification(db, env, {
@@ -692,12 +715,6 @@ export async function handlePaymentWebhook(request, env, provider) {
         .bind('ignored', 'Payment not located', now, webhookRowId).run();
       return Response.json({ ok: true, ignored: true });
     }
-    if (provider === 'mercadopago' && payment.provider_payment_id !== providerPaymentId) {
-      await db.prepare('UPDATE payments SET provider_payment_id = ?, updated_at = ? WHERE owner = ? AND id = ?')
-        .bind(providerPaymentId, now, payment.owner, payment.id).run();
-      payment.provider_payment_id = providerPaymentId;
-    }
-
     await db.prepare('UPDATE webhook_events SET owner = ?, payment_id = ?, payload_json = ? WHERE id = ?')
       .bind(payment.owner, payment.id, JSON.stringify({ providerPaymentId }), webhookRowId).run();
 
@@ -707,6 +724,12 @@ export async function handlePaymentWebhook(request, env, provider) {
       await db.prepare('UPDATE webhook_events SET status = ?, error_message = ?, processed_at = ? WHERE id = ?')
         .bind('processed', 'Divergência encaminhada para revisão', now, webhookRowId).run();
       return Response.json({ ok: true, divergent: true });
+    }
+
+    if (provider === 'mercadopago' && payment.provider_payment_id !== providerPaymentId) {
+      await db.prepare('UPDATE payments SET provider_payment_id = ?, updated_at = ? WHERE owner = ? AND id = ?')
+        .bind(providerPaymentId, now, payment.owner, payment.id).run();
+      payment.provider_payment_id = providerPaymentId;
     }
 
     const targetStatus = provider === 'sandbox' ? remote.status : providerStatus(provider, remote.status);
@@ -838,12 +861,8 @@ export async function handleAdminFinance(request, db, env, ctx) {
   const url = new URL(request.url);
 
   if (request.method === 'GET') {
-    const [payments, refunds, reconciliations, webhooks] = await db.batch([
-      db.prepare(
-        `SELECT p.*, o.number AS orderNumber, o.customer_name AS customerName
-         FROM payments p JOIN orders o ON o.owner = p.owner AND o.id = p.order_id
-         WHERE p.owner = ? ORDER BY p.created_at DESC LIMIT 200`,
-      ).bind(ctx.owner),
+    const report = await financeReport(db, env, ctx.owner, url.searchParams);
+    const [refunds, reconciliations, webhooks] = await db.batch([
       db.prepare(
         `SELECT r.*, o.number AS orderNumber FROM refunds r JOIN orders o ON o.owner = r.owner AND o.id = r.order_id
          WHERE r.owner = ? ORDER BY r.created_at DESC LIMIT 100`,
@@ -859,7 +878,7 @@ export async function handleAdminFinance(request, db, env, ctx) {
       ).bind(ctx.owner),
     ]);
     return Response.json({
-      payments: payments.results,
+      ...report,
       refunds: refunds.results,
       reconciliations: reconciliations.results,
       webhooks: webhooks.results,
@@ -912,16 +931,33 @@ export async function handleAdminFinance(request, db, env, ctx) {
     }
 
     const cfg = paymentConfig(env, ctx.isDemo);
+    const simulated = payment.provider === 'sandbox' && cfg.provider === 'sandbox' && env.KORE_ENV !== 'production';
+    if (!simulated && (!['mercadopago','asaas'].includes(payment.provider) ||
+        cfg.provider !== payment.provider || !cfg.token || !payment.provider_payment_id)) {
+      throw new InputError('Configure o provedor original antes de solicitar um estorno.', 409);
+    }
+    const refundId = 'rfd-' + id(body.requestId);
+    // Reserve the refundable balance before contacting the provider. An ambiguous
+    // result stays pending for reconciliation instead of initiating a second refund.
+    const claim = await db.prepare(`
+      INSERT INTO refunds (owner,id,order_id,payment_id,amount,reason,status,requested_by,created_at,updated_at)
+      SELECT owner,?,order_id,id,?,?,'pending',?,?,? FROM payments p
+      WHERE owner=? AND id=? AND status IN ('paid','partially_refunded')
+        AND NOT EXISTS (SELECT 1 FROM refunds WHERE owner=p.owner AND payment_id=p.id AND status='pending')
+        AND (SELECT coalesce(sum(amount),0) FROM refunds WHERE owner=p.owner AND payment_id=p.id AND status='completed')=?
+      ON CONFLICT(owner,id) DO NOTHING`).bind(refundId,amount,reason,ctx.userId || ctx.identity,now,now,
+        ctx.owner,paymentId,refundedSoFar).run();
+    if (!claim.meta.changes) throw new InputError('Confira os estornos existentes antes de repetir a operação.', 409);
     let providerRefundId = '';
     if (cfg.provider === 'mercadopago' && cfg.token && payment.provider_payment_id) {
       const res = await fetch(`https://api.mercadopago.com/v1/payments/${encodeURIComponent(payment.provider_payment_id)}/refunds`, {
         method: 'POST',
-        headers: { Authorization: 'Bearer ' + cfg.token, 'Content-Type': 'application/json' },
+        headers: { 'X-Idempotency-Key': refundId, Authorization: 'Bearer ' + cfg.token, 'Content-Type': 'application/json' },
         body: JSON.stringify({ amount: Number((amount / 100).toFixed(2)) }),
         signal: AbortSignal.timeout(12000),
       });
       const data = await res.json();
-      if (!res.ok) throw new InputError(data.message || 'Falha ao solicitar estorno no Mercado Pago.', 502);
+      if (!res.ok || data.status !== 'approved' || !data.id) throw new InputError('Estorno pendente de conferência no Mercado Pago.', 502);
       providerRefundId = String(data.id || '');
     } else if (cfg.provider === 'asaas' && cfg.token && payment.provider_payment_id) {
       const res = await fetch(`${cfg.baseUrl}/v3/payments/${encodeURIComponent(payment.provider_payment_id)}/refund`, {
@@ -931,20 +967,18 @@ export async function handleAdminFinance(request, db, env, ctx) {
         signal: AbortSignal.timeout(12000),
       });
       const data = await res.json();
-      if (!res.ok) throw new InputError('Falha ao solicitar estorno no Asaas.', 502);
+      if (!res.ok || !['REFUNDED','PARTIALLY_REFUNDED'].includes(data.status)) throw new InputError('Estorno pendente de conferência no Asaas.', 502);
       providerRefundId = String(data.id || '');
     } else {
       providerRefundId = 'rfnd_' + crypto.randomUUID().slice(0, 12);
     }
 
-    const refundId = 'rfd-' + crypto.randomUUID();
+
     const isTotal = amount === maxRefundable;
     const nextPayStatus = isTotal ? 'refunded' : 'partially_refunded';
 
-    await db.prepare(
-      `INSERT INTO refunds (owner, id, order_id, payment_id, provider_refund_id, amount, reason, status, requested_by, created_at, updated_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, 'completed', ?, ?, ?)`,
-    ).bind(ctx.owner, refundId, payment.order_id, payment.id, providerRefundId, amount, reason, ctx.userId || ctx.identity, now, now).run();
+    await db.prepare("UPDATE refunds SET status='completed', provider_refund_id=?, updated_at=? WHERE owner=? AND id=? AND status='pending'")
+      .bind(providerRefundId,new Date().toISOString(),ctx.owner,refundId).run();
 
     await applyPaymentStatusTransition(db, env, payment, nextPayStatus, {
       reason: 'Estorno: ' + reason,

@@ -1,5 +1,7 @@
 # Auditoria do projeto
 
+> Registro histórico. Consulte a [validação de 12/12/2026](VALIDACAO_LOCAL.md) para o estado posterior dos testes e das notificações.
+
 **Referência:** branch `main`, commit inicial `9b9593d953fceedb5a323b1f252b2f19243cae62`. **Data desta execução:** 08/12/2026. A árvore estava limpa antes das alterações desta tarefa.
 
 ## Estado real encontrado

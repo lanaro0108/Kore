@@ -1,3 +1,4 @@
+import { basketReview } from '../shared/checkout.mjs';
 import { useEffect, useRef, useState } from 'react';
 import { ArrowLeft, ArrowRight, Check, Copy, CreditCard, Lock, Package, QrCode, ShoppingCart, Trash2, Truck } from 'lucide-react';
 import { apiFetch } from './api-client.mjs';
@@ -161,18 +162,27 @@ export function CheckoutPage({ cart, auth, onAuthChange, onCartRefresh }) {
     ? newAddress.zipcode
     : (addresses.find(a => a.id === selectedAddressId)?.zipcode || '');
 
+  const [refreshQuote, setRefreshQuote] = useState(0);
+  const basket = JSON.stringify(basketReview(cart?.items || []));
   useEffect(() => {
+    setQuote(null);
+    setShippingOptionId('');
     const clean = String(activeZipcode || '').replace(/\D/g, '');
-    if (clean.length !== 8 || !cart?.items?.length) return;
+    if (clean.length !== 8 || basket === '[]') return;
+    const controller = new AbortController();
     apiFetch('/api/store/shipping/quote', {
-      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ zipcode: clean }),
-    }).then(r => r.json()).then(q => {
-      if (q.options?.length) {
-        setQuote(q);
-        setShippingOptionId(q.options[0].id);
-      }
-    }).catch(() => {});
-  }, [activeZipcode, cart?.items?.length]);
+      method: 'POST', signal: controller.signal,
+      headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ zipcode: clean }),
+    }).then(async response => {
+      const q = await response.json();
+      if (controller.signal.aborted) return;
+      if (!response.ok || !q.options?.length) throw new Error();
+      setQuote(q);
+    }).catch(() => {
+      if (!controller.signal.aborted) setQuote({ failed: true });
+    });
+    return () => controller.abort();
+  }, [activeZipcode, basket, refreshQuote, selectedAddressId, useNewAddress]);
 
   if (!auth?.customer) {
     return <div className="store-account-wrap">
@@ -193,12 +203,12 @@ export function CheckoutPage({ cart, auth, onAuthChange, onCartRefresh }) {
     </div>;
   }
 
-  const chosenShipping = quote?.options?.find(o => o.id === shippingOptionId) || quote?.options?.[0];
+  const chosenShipping = quote?.options?.find(o => o.id === shippingOptionId);
   const total = cart.subtotal + (chosenShipping?.freightCents || 0);
 
   async function submitCheckout(e) {
     e.preventDefault();
-    if (busy) return;
+    if (busy || !chosenShipping || chosenShipping.id === 'manual-quote') return;
     if (!cart.requiresSupplierConfirmation && (!paymentConfig.configured || !paymentConfig.supportedMethods.includes(paymentMethod))) {
       setError('O pagamento não está disponível neste ambiente. Tente novamente mais tarde.');
       return;
@@ -211,6 +221,9 @@ export function CheckoutPage({ cart, auth, onAuthChange, onCartRefresh }) {
         phone,
         ...(useNewAddress ? { address: newAddress } : { addressId: selectedAddressId }),
         shippingOptionId,
+        reviewedItems: basketReview(cart.items),
+        reviewedFreight: chosenShipping.freightCents,
+        reviewedTotal: total,
         paymentMethod,
         notes,
       };
@@ -220,6 +233,10 @@ export function CheckoutPage({ cart, auth, onAuthChange, onCartRefresh }) {
         body: JSON.stringify(payload),
       });
       const json = await res.json();
+      if (res.status === 409) {
+        setRefreshQuote(v => v+1);
+        onCartRefresh?.();
+      }
       if (!res.ok) throw new Error(json.error || 'Não foi possível concluir o pedido.');
       setResult(json);
       onCartRefresh?.();
@@ -279,10 +296,10 @@ export function CheckoutPage({ cart, auth, onAuthChange, onCartRefresh }) {
 
         <section className="panel" style={{ padding: 18 }}>
           <h3>3. Modalidade de entrega</h3>
-          {quote?.options?.length ? <div style={{ marginTop: 10, display: 'grid', gap: 8 }}>
+          {quote?.failed ? <button type="button" className="store-button" onClick={() => setRefreshQuote(v => v+1)}>Tentar calcular o frete novamente</button> : quote?.options?.length ? <div style={{ marginTop: 10, display: 'grid', gap: 8 }}>
             {quote.options.map(opt => (
               <label key={opt.id} className="sheet-complete">
-                <input type="radio" name="shippingOpt" checked={shippingOptionId === opt.id} onChange={() => setShippingOptionId(opt.id)}/>
+                <input type="radio" name="shippingOpt" disabled={opt.id === 'manual-quote'} checked={shippingOptionId === opt.id} onChange={() => setShippingOptionId(opt.id)}/>
                 <span><strong>{opt.carrier} — {opt.service}</strong> · {opt.freightCents > 0 ? money(opt.freightCents) : (opt.requiresQuoteConfirmation ? 'Frete a confirmar' : 'Grátis')}
                   {opt.note && <small>{opt.note}</small>}</span>
               </label>
@@ -320,10 +337,10 @@ export function CheckoutPage({ cart, auth, onAuthChange, onCartRefresh }) {
         </ul>
         <div className="sale-totals" style={{ marginTop: 14 }}>
           <div><span>Subtotal</span><strong>{money(cart.subtotal)}</strong></div>
-          <div><span>Frete</span><strong>{chosenShipping ? (chosenShipping.freightCents > 0 ? money(chosenShipping.freightCents) : 'A confirmar') : '—'}</strong></div>
+          <div><span>Frete</span><strong>{chosenShipping ? (chosenShipping.freightCents > 0 ? money(chosenShipping.freightCents) : 'Grátis') : '—'}</strong></div>
           <div><span>Total</span><strong>{money(total)}</strong></div>
         </div>
-        <button type="submit" className="store-button" style={{ width: '100%', marginTop: 16 }} disabled={busy || !chosenShipping || (!cart.requiresSupplierConfirmation && (!paymentConfig.configured || !paymentConfig.supportedMethods.includes(paymentMethod)))}>
+        <button type="submit" className="store-button" style={{ width: '100%', marginTop: 16 }} disabled={busy || !chosenShipping || chosenShipping.id === 'manual-quote' || (!cart.requiresSupplierConfirmation && (!paymentConfig.configured || !paymentConfig.supportedMethods.includes(paymentMethod)))}>
           <Lock size={16}/>{busy ? 'Processando…' : cart.requiresSupplierConfirmation ? 'Solicitar confirmação do pedido' : 'Confirmar pedido e pagar'}
         </button>
       </aside>
